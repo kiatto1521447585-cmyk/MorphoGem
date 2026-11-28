@@ -221,7 +221,8 @@ def run(source_mgem, out_dir, assembly_node_id='', stage_only=False):
         raise ValueError('No body/head mesh found to rig (all connected parts were classified as hair)')
 
     if stage_only:
-        # Export single-mesh lightweight bald GLB for Tripo cloud auto-rigging + separate hair blend
+        # Export single-mesh bald FBX (preserves Quad Smart Mesh topology) + GLB for Tripo cloud auto-rigging,
+        # plus separate hair blend preserving exact world transforms & materials.
         export_mod.pack_all_images()
         bpy.ops.object.select_all(action='DESELECT')
         for bm in bald_meshes:
@@ -231,7 +232,21 @@ def run(source_mgem, out_dir, assembly_node_id='', stage_only=False):
             bpy.ops.object.join()
         joined_bald = bpy.context.active_object
         joined_bald.name = 'MorphoGemBald'
+        quad_count = sum(1 for p in joined_bald.data.polygons if len(p.vertices) == 4)
+        total_polys = len(joined_bald.data.polygons)
+        bald_fbx = out / 'bald_for_rig.fbx'
         bald_glb = out / 'bald_for_rig.glb'
+        bpy.ops.export_scene.fbx(
+            filepath=str(bald_fbx),
+            use_selection=True,
+            object_types={'MESH'},
+            bake_anim=False,
+            add_leaf_bones=False,
+            path_mode='COPY',
+            embed_textures=True,
+            axis_forward='-Z',
+            axis_up='Y',
+        )
         bpy.ops.export_scene.gltf(
             filepath=str(bald_glb),
             export_format='GLB',
@@ -249,13 +264,17 @@ def run(source_mgem, out_dir, assembly_node_id='', stage_only=False):
         if hair_meshes:
             bpy.ops.wm.save_as_mainfile(filepath=str(hair_blend), copy=True)
         manifest = {
+            'baldFbx': str(bald_fbx),
             'baldGlb': str(bald_glb),
             'hairBlend': str(hair_blend) if hair_meshes else '',
             'hairCount': len(hair_meshes),
+            'baldPolys': total_polys,
+            'baldQuads': quad_count,
+            'isQuadSmartMesh': total_polys > 0 and (quad_count / total_polys) >= 0.5,
             'materialMode': (asm.get('params') or {}).get('materialMode') or 'pbr',
         }
         (out / 'stage-manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
-        print(f'[export-rigged-vrm] Staged bald GLB + {len(hair_meshes)} hair meshes for Tripo cloud VRM rig')
+        print(f'[export-rigged-vrm] Staged bald FBX/GLB ({total_polys} polys, {quad_count} quads) + {len(hair_meshes)} hair meshes for Tripo cloud VRM rig')
         return
 
     # Build VRM Humanoid Armature from bald body+head metrics & bind anatomical 4-bone weights
@@ -322,6 +341,15 @@ def run(source_mgem, out_dir, assembly_node_id='', stage_only=False):
         export_mod.pack_all_images()
 
     bpy.ops.wm.save_as_mainfile(filepath=str(blend_out), copy=True)
+
+    attach_mod = load_sibling_module('attach_hair_to_rig', 'attach-hair-to-rig.py')
+    meta = attach_mod.build_vrm_humanoid_meta(
+        arm_obj,
+        all_meshes,
+        [hm.name for hm in hair_meshes],
+        engine='offline',
+    )
+    (out / 'vrm_humanoid_meta.json').write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding='utf-8')
     print(f'[export-rigged-vrm] Done: {len(bald_meshes)} rigged body/head + {len(hair_meshes)} Head-bound hair meshes')
 
 

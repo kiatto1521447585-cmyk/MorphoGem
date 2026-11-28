@@ -645,7 +645,9 @@ export function initNodeCanvas(hooks) {
     const grpBuiltin = document.createElement('optgroup');
     grpBuiltin.label = tr('内置标准模板', 'Built-in Templates');
     const builtins = [
-      ['standard_split', tr('模板：精细角色拆分（裸脸 + 头发 + 服装身体）', 'Template: Standard Character Split (Face + Hair + Body)')],
+      ['vrm_smart_whole', tr('模板：能动的 VRM 娃娃 · 整体直出（Smart Mesh → Auto Rig → UniVRM）', 'Template: Movable VRM Doll · Direct (Smart Mesh → Auto Rig → UniVRM)')],
+      ['vrm_smart_doll', tr('模板：能动的 VRM 娃娃 · 拆发精修（Smart Mesh 裸脸+发+身体 → Auto Rig）', 'Template: Movable VRM Doll · Hair Split (Smart Mesh Face+Hair+Body → Auto Rig)')],
+      ['standard_split', tr('模板：精细角色拆分（高精手办 · 裸脸 + 头发 + 服装身体）', 'Template: Standard HD Character Split (Face + Hair + Body)')],
       ['deluxe_composite', tr('模板：豪华多件复合（裸脸 + 发 + 上衣 + 下裙 + 翅膀 + 武器）', 'Template: Deluxe 6-Part Composite (Face + Hair + Outfit + Wings + Weapon)')],
       ['mask_custom_split', tr('模板：Mask 遮罩精准拆件（主立绘 + Mask 遮罩拆分）', 'Template: Mask-Guided Part Extraction (Concept + Mask)')],
       ['single_prop', tr('模板：自由单件 / 道具', 'Template: Standalone Prop / Weapon')],
@@ -3464,7 +3466,8 @@ export function initNodeCanvas(hooks) {
       btnRig.disabled = connected.length === 0 || rigBusy;
       btnRig.textContent = rigBusy
         ? '⏳ VRM 绑骨进行中（预计 2~5 分钟，请勿重复点击）…'
-        : '🦴 一键 VRM 绑骨并挂回独立头发 (FBX / GLB / Blend)';
+        : '🦴 一键 VRM 娃娃绑骨导出 (Auto Rig → UniVRM)';
+      btnRig.title = '优先调用 Tripo 云端 VRM 自动绑骨（Smart Mesh 整体直出免重传，拆发模式自动将头发 100% 挂回 Head 骨骼），并附带 Unity + UniVRM 转换指南与人形映射清单';
       btnRig.onclick = () => {
         if (btnRig.disabled || hooks.isRigExporting?.()) return;
         btnRig.disabled = true;

@@ -13,6 +13,7 @@ Usage:
     [--hair-pos 0,0,0] [--hair-scale 1.0] [--test-pose]
 """
 import argparse
+import json
 import math
 import sys
 from pathlib import Path
@@ -28,6 +29,87 @@ HEAD_BONE_CANDIDATES = (
     'def-head',
     'valvebiped.bip01_head1',
 )
+
+VRM_HUMANOID_PATTERNS = {
+    'hips': ('hips', 'pelvis', 'j_bip_c_hips', 'mixamorig:hips'),
+    'spine': ('spine', 'j_bip_c_spine', 'mixamorig:spine'),
+    'chest': ('chest', 'spine1', 'j_bip_c_chest', 'mixamorig:spine1'),
+    'upperChest': ('upperchest', 'upper_chest', 'spine2', 'j_bip_c_upperchest', 'mixamorig:spine2'),
+    'neck': ('neck', 'j_bip_c_neck', 'mixamorig:neck'),
+    'head': ('head', 'j_bip_c_head', 'mixamorig:head'),
+    'leftShoulder': ('leftshoulder', 'shoulder.l', 'shoulder_l', 'j_bip_l_shoulder', 'mixamorig:leftshoulder'),
+    'leftUpperArm': ('leftupperarm', 'upperarm.l', 'upper_arm.l', 'leftarm', 'j_bip_l_upperarm', 'mixamorig:leftarm'),
+    'leftLowerArm': ('leftlowerarm', 'lowerarm.l', 'lower_arm.l', 'leftforearm', 'j_bip_l_lowerarm', 'mixamorig:leftforearm'),
+    'leftHand': ('lefthand', 'hand.l', 'hand_l', 'j_bip_l_hand', 'mixamorig:lefthand'),
+    'rightShoulder': ('rightshoulder', 'shoulder.r', 'shoulder_r', 'j_bip_r_shoulder', 'mixamorig:rightshoulder'),
+    'rightUpperArm': ('rightupperarm', 'upperarm.r', 'upper_arm.r', 'rightarm', 'j_bip_r_upperarm', 'mixamorig:rightarm'),
+    'rightLowerArm': ('rightlowerarm', 'lowerarm.r', 'lower_arm.r', 'rightforearm', 'j_bip_r_lowerarm', 'mixamorig:rightforearm'),
+    'rightHand': ('righthand', 'hand.r', 'hand_r', 'j_bip_r_hand', 'mixamorig:righthand'),
+    'leftUpperLeg': ('leftupperleg', 'upperleg.l', 'thigh.l', 'leftupleg', 'j_bip_l_upperleg', 'mixamorig:leftupleg'),
+    'leftLowerLeg': ('leftlowerleg', 'lowerleg.l', 'shin.l', 'leftleg', 'j_bip_l_lowerleg', 'mixamorig:leftleg'),
+    'leftFoot': ('leftfoot', 'foot.l', 'foot_l', 'j_bip_l_foot', 'mixamorig:leftfoot'),
+    'leftToes': ('lefttoes', 'lefttoebase', 'toe.l', 'j_bip_l_toebase', 'mixamorig:lefttoebase'),
+    'rightUpperLeg': ('rightupperleg', 'upperleg.r', 'thigh.r', 'rightupleg', 'j_bip_r_upperleg', 'mixamorig:rightupleg'),
+    'rightLowerLeg': ('rightlowerleg', 'lowerleg.r', 'shin.r', 'rightleg', 'j_bip_r_lowerleg', 'mixamorig:rightleg'),
+    'rightFoot': ('rightfoot', 'foot.r', 'foot_r', 'j_bip_r_foot', 'mixamorig:rightfoot'),
+    'rightToes': ('righttoes', 'righttoebase', 'toe.r', 'j_bip_r_toebase', 'mixamorig:righttoebase'),
+}
+
+
+def build_vrm_humanoid_meta(arm_obj, all_meshes, hair_mesh_names, engine='tripo'):
+    bones = [b.name for b in arm_obj.data.bones]
+    lower_map = {b.lower(): b for b in bones}
+    humanoid_map = {}
+    for vrm_slot, candidates in VRM_HUMANOID_PATTERNS.items():
+        matched = None
+        for cand in candidates:
+            if cand in lower_map:
+                matched = lower_map[cand]
+                break
+        if not matched:
+            for b in bones:
+                bl = b.lower().replace(' ', '').replace('-', '_')
+                if any(cand in bl for cand in candidates):
+                    matched = b
+                    break
+        if matched:
+            humanoid_map[vrm_slot] = matched
+
+    mesh_stats = []
+    total_polys = 0
+    total_quads = 0
+    for m in all_meshes:
+        n_p = len(m.data.polygons)
+        n_q = sum(1 for p in m.data.polygons if len(p.vertices) == 4)
+        total_polys += n_p
+        total_quads += n_q
+        mesh_stats.append({
+            'name': m.name,
+            'vertices': len(m.data.vertices),
+            'polygons': n_p,
+            'quads': n_q,
+            'isIndependentHair': m.name in hair_mesh_names,
+        })
+
+    return {
+        'spec': 'VRM 1.0 / Unity UniVRM Humanoid Ready',
+        'workflow': 'Image -> Tripo Smart Mesh -> Auto Rig -> FBX -> Unity + UniVRM -> .vrm',
+        'rigEngine': engine,
+        'armature': arm_obj.name,
+        'boneCount': len(bones),
+        'totalPolygons': total_polys,
+        'quadRatio': round(total_quads / total_polys, 4) if total_polys else 0.0,
+        'humanoidBoneMap': humanoid_map,
+        'independentHairMeshes': list(hair_mesh_names),
+        'meshes': mesh_stats,
+        'unityUniVrmChecklist': [
+            '1. Import the rigged FBX into Unity (with UniVRM 0.x or VRM 1.0 package installed).',
+            '2. In FBX Import Settings -> Rig tab -> set Animation Type = Humanoid, Avatar Definition = Create From This Model, click Apply & verify bone mapping.',
+            '3. Drag prefab into Scene, extract/switch materials to VRM/MToon (or VRM10/MToon10) for anime cel shading.',
+            '4. Add VRM Expression / BlendShape clips and VRM SpringBone components on independent hair meshes (if present).',
+            '5. Export via menu: VRM0 / VRM1 -> Export VRM.',
+        ],
+    }
 
 
 def find_head_bone(armature_obj):
@@ -76,11 +158,13 @@ def attach_hair_to_head(rigged_bald_path: Path, hair_path: Path, out_dir: Path, 
         raise RuntimeError(f'No Head bone found in armature "{arm.name}". Bones: {[b.name for b in arm.data.bones]}')
     print(f'[attach-hair] Found armature="{arm.name}", head_bone="{head_bone.name}"')
 
+    hair_mesh_names = []
     if hair_path and str(hair_path).strip():
         hair_objs = import_any(hair_path)
         hair_meshes = [o for o in hair_objs if o.type == 'MESH']
         if not hair_meshes:
             raise RuntimeError(f'No mesh found in hair asset: {hair_path}')
+        hair_mesh_names = [hm.name for hm in hair_meshes]
 
         # Optional placement offset/scale for hair
         for hm in hair_meshes:
@@ -153,7 +237,16 @@ def attach_hair_to_head(rigged_bald_path: Path, hair_path: Path, out_dir: Path, 
         export_draco_mesh_compression_enable=False,
     )
     bpy.ops.wm.save_as_mainfile(filepath=str(blend_out), copy=True)
-    print(f'[attach-hair] Exported: {fbx_out.name}, {glb_out.name}, {blend_out.name}')
+
+    meta = build_vrm_humanoid_meta(
+        arm,
+        [o for o in export_objs if o.type == 'MESH'],
+        hair_mesh_names,
+        engine='tripo',
+    )
+    meta_out = out_dir / 'vrm_humanoid_meta.json'
+    meta_out.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding='utf-8')
+    print(f'[attach-hair] Exported: {fbx_out.name}, {glb_out.name}, {blend_out.name}, {meta_out.name}')
 
     if test_pose:
         # Tilt head slightly and raise left arm to verify zero hair-to-shoulder stretching
@@ -180,7 +273,7 @@ def attach_hair_to_head(rigged_bald_path: Path, hair_path: Path, out_dir: Path, 
         scene.render.resolution_y = 900
         if not scene.world:
             scene.world = bpy.data.worlds.new('World')
-        bg = scene.world.node_tree.nodes.get('Background')
+        bg = next((n for n in scene.world.node_tree.nodes if n.type == 'BACKGROUND'), None)
         if bg:
             bg.inputs[0].default_value = (0.14, 0.17, 0.23, 1.0)
             bg.inputs[1].default_value = 1.15

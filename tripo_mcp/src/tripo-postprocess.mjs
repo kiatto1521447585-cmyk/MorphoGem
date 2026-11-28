@@ -461,7 +461,7 @@ export async function runRigging(controller, {
         return { kind: 'direct', x: r.x + r.width / 2, y: r.y + r.height / 2 };
       }
       const combos = [...document.querySelectorAll('[role="combobox"], button')].filter(
-        el => el.offsetParent !== null && el.getBoundingClientRect().x < 380 && /preset|skeleton|humanoid|mixamo|vrm/i.test(el.innerText || '')
+        el => el.offsetParent !== null && el.getBoundingClientRect().x < 380 && /preset|skeleton|humanoid|mixamo|vrm|预设|骨骼|人形/i.test(el.innerText || '')
       );
       for (const c of combos) {
         if ((c.innerText || '').toUpperCase().includes(wantPreset.toUpperCase())) return { kind: 'already_selected' };
@@ -502,7 +502,7 @@ export async function runRigging(controller, {
       const btn = [...document.querySelectorAll('button')].find(b => {
         const r = b.getBoundingClientRect();
         const t = (b.innerText || '').trim();
-        return r.x < 360 && r.y > window.innerHeight * 0.65 && !b.disabled && /auto-rig|rig|generate|start/i.test(t);
+        return r.x < 360 && r.y > window.innerHeight * 0.65 && !b.disabled && /auto-rig|rig|generate|start|自动绑|绑骨|绑定|生成|开始/i.test(t);
       });
       if (!btn) return false;
       btn.click();

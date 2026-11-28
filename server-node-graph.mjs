@@ -135,7 +135,34 @@ export async function runGraphExportBlender(kitBytes, assemblyNodeId = '') {
 
 let rigExportBusy = false;
 
-export async function runGraphRigExportBlender(kitBytes, assemblyNodeId = '') {
+function buildUnityUniVrmGuideMd(safeBase, engine = 'tripo') {
+  return [
+    `# ${safeBase} — Unity + UniVRM 转换指南 (Movable VRM Doll Guide)`,
+    '',
+    `> 绑骨引擎 / Rig Engine: **${engine === 'tripo' ? 'Tripo Cloud Auto-Rig (VRM)' : 'Offline Blender VRM Humanoid Auto-Rig'}**`,
+    '> 推荐完整链路 / Recommended Pipeline:',
+    '> `图像 → Tripo Smart Mesh (Quad 四边面) → Auto Rig (VRM) → FBX → Unity + UniVRM → .vrm`',
+    '',
+    '## 一、导入 Unity 并生成 .vrm 步骤',
+    `1. 将本包内的 \`${safeBase}-vrm-rigged.fbx\` 拖入已安装 **UniVRM (VRM 0.x 或 VRM 1.0)** 插件的 Unity 工程。`,
+    '2. 选中 FBX 文件，在 Inspector → **Rig** 页签：',
+    '   - `Animation Type` 设为 **Humanoid**',
+    '   - `Avatar Definition` 设为 **Create From This Model**',
+    '   - 点击 **Apply** → **Configure**，核对骨骼映射（可对照同目录 `vrm_humanoid_meta.json`）。',
+    '3. 在 **Materials** 页签点击 **Extract Textures / Extract Materials**，将材质 Shader 切换为 **VRM/MToon**（或 **VRM10/MToon10**）获得二次元赛璐璐效果。',
+    '4. 将角色 Prefab 拖入场景，按需添加：',
+    '   - **VRM 元数据**：标题、作者、版权与许可设置',
+    '   - **表情（Expressions / BlendShapes）**：眨眼、口型（A/I/U/E/O）、喜怒哀乐',
+    '   - **头发物理（VRM SpringBone）**：若使用「拆发精修」模板，独立头发网格已 100% 绑定至 `Head` 骨骼，可直接挂接头发飘动弹簧骨而无肩部拉扯。',
+    '5. 顶部菜单点击 **VRM0 → Export to VRM 0.x**（或 **VRM1 → Export VRM 1.0**）即可导出标准可动 `.vrm` 角色文件！',
+    '',
+    '## 二、Blender 用户提示',
+    `- 同目录的 \`${safeBase}-vrm-rigged.blend\` 已打包全部贴图与骨骼权重；若安装了 **VRM Add-on for Blender**，也可直接在 Blender 中编辑人形映射与导出 \`.vrm\`。`,
+    '',
+  ].join('\n');
+}
+
+export async function runGraphRigExportBlender(kitBytes, assemblyNodeId = '', directCloudModelId = '') {
   const blender = await findBlender();
   if (!blender) throw Error('尚未配置 Blender 路径！请点击右上角「⚙ 设置」（或桌面端顶栏的 Blender 按钮）指定本机的 blender.exe 后再绑骨导出。');
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'ng-rig-export-'));
@@ -161,29 +188,54 @@ export async function runGraphRigExportBlender(kitBytes, assemblyNodeId = '') {
     const inputKit = path.join(tmp, 'input.mgem');
     await fs.writeFile(inputKit, kitBytes);
 
-    // 1. Prefer Tripo Studio cloud VRM auto-rigging (with automatic orientation dialog confirm)
+    // 1. Prefer Tripo Studio cloud VRM auto-rigging:
+    //    - Whole-body Smart Mesh reuse: if single non-hair candidate already exists live in Tripo Studio, rig directly by modelId (0 re-upload, 100% quad topology preserved).
+    //    - Multi-part split: stage bald body+head (FBX for Quad Smart Mesh, GLB otherwise), upload + auto-rig, then attach independent hair 100% to Head bone.
     let tripoRiggedFbx = '';
     let stageManifest = null;
     let fallbackReason = '';
     try {
       const daemon = await ensureTripoDaemonState();
-      const stageDir = path.join(tmp, 'stage');
-      const stageArgs = [inputKit, stageDir, '--stage-only'];
-      if (assemblyNodeId) stageArgs.push('--assembly-node', assemblyNodeId);
-      await runBlenderScript('scripts/export-rigged-vrm-graph.py', stageArgs);
-      stageManifest = JSON.parse(await fs.readFile(path.join(stageDir, 'stage-manifest.json'), 'utf8'));
-
       const tripoOutDir = path.join(tmp, 'tripo_rig_out');
       await fs.mkdir(tripoOutDir, {recursive: true});
-      const rigRes = await callTripoDaemon(daemon.port, daemon.token, 'rig', {
-        filePath: stageManifest.baldGlb,
-        rotateX: 0,
-        rotateY: 0,
-        rotateZ: 0,
-        skeletonPreset: 'VRM',
-        exportPreset: 'Blender',
-        outputDir: tripoOutDir,
-      });
+
+      let reusedLiveId = '';
+      if (directCloudModelId) {
+        try {
+          const st = await callTripoDaemon(daemon.port, daemon.token, 'status', {maxAssets: 24});
+          if (Array.isArray(st?.assets) && st.assets.some(a => a.modelId === directCloudModelId && a.status === 'ready')) {
+            reusedLiveId = directCloudModelId;
+          }
+        } catch { /* fall through to staged upload */ }
+      }
+
+      let rigRes = null;
+      if (reusedLiveId) {
+        rigRes = await callTripoDaemon(daemon.port, daemon.token, 'rig', {
+          modelId: reusedLiveId,
+          skeletonPreset: 'VRM',
+          exportPreset: 'Blender',
+          outputDir: tripoOutDir,
+        });
+      } else {
+        const stageDir = path.join(tmp, 'stage');
+        const stageArgs = [inputKit, stageDir, '--stage-only'];
+        if (assemblyNodeId) stageArgs.push('--assembly-node', assemblyNodeId);
+        await runBlenderScript('scripts/export-rigged-vrm-graph.py', stageArgs);
+        stageManifest = JSON.parse(await fs.readFile(path.join(stageDir, 'stage-manifest.json'), 'utf8'));
+
+        const useQuadFbx = Boolean(stageManifest.isQuadSmartMesh && stageManifest.baldFbx);
+        rigRes = await callTripoDaemon(daemon.port, daemon.token, 'rig', {
+          filePath: useQuadFbx ? stageManifest.baldFbx : stageManifest.baldGlb,
+          rotateX: 0,
+          rotateY: useQuadFbx ? 90 : 0,
+          rotateZ: 0,
+          skeletonPreset: 'VRM',
+          exportPreset: 'Blender',
+          outputDir: tripoOutDir,
+        });
+      }
+
       if (rigRes?.export?.fbx) {
         tripoRiggedFbx = rigRes.export.fbx;
       } else {
@@ -200,12 +252,13 @@ export async function runGraphRigExportBlender(kitBytes, assemblyNodeId = '') {
       const attachArgs = ['--rigged-bald', tripoRiggedFbx, '--out-dir', attachOut];
       if (stageManifest?.hairBlend) attachArgs.push('--hair', stageManifest.hairBlend);
       await runBlenderScript('scripts/attach-hair-to-rig.py', attachArgs);
-      const [fbxBytes, glbBytes, blendBytes] = await Promise.all([
+      const [fbxBytes, glbBytes, blendBytes, metaBytes] = await Promise.all([
         fs.readFile(path.join(attachOut, 'rigged_with_hair.fbx')),
         fs.readFile(path.join(attachOut, 'rigged_with_hair.glb')),
         fs.readFile(path.join(attachOut, 'rigged_with_hair.blend')),
+        fs.readFile(path.join(attachOut, 'vrm_humanoid_meta.json')).catch(() => Buffer.from('{}')),
       ]);
-      return {fbxBytes, glbBytes, blendBytes, engine: 'tripo', fallbackReason: ''};
+      return {fbxBytes, glbBytes, blendBytes, metaBytes, engine: 'tripo', fallbackReason: ''};
     }
 
     // 3. Fallback: offline Blender VRM Humanoid auto-rig + Head-bone hair attachment
@@ -213,12 +266,13 @@ export async function runGraphRigExportBlender(kitBytes, assemblyNodeId = '') {
     if (assemblyNodeId) fallbackArgs.push('--assembly-node', assemblyNodeId);
     await runBlenderScript('scripts/export-rigged-vrm-graph.py', fallbackArgs);
 
-    const [fbxBytes, glbBytes, blendBytes] = await Promise.all([
+    const [fbxBytes, glbBytes, blendBytes, metaBytes] = await Promise.all([
       fs.readFile(path.join(tmp, 'rigged.fbx')),
       fs.readFile(path.join(tmp, 'rigged.glb')),
       fs.readFile(path.join(tmp, 'rigged.blend')),
+      fs.readFile(path.join(tmp, 'vrm_humanoid_meta.json')).catch(() => Buffer.from('{}')),
     ]);
-    return {fbxBytes, glbBytes, blendBytes, engine: 'offline', fallbackReason};
+    return {fbxBytes, glbBytes, blendBytes, metaBytes, engine: 'offline', fallbackReason};
   } finally {
     await fs.rm(tmp, {recursive: true, force: true}).catch(() => {});
   }
@@ -595,7 +649,7 @@ export async function handleNodeGraphRequest(req, res, pathname) {
       return true;
     }
 
-    // 3. One-click VRM Humanoid auto-rig (body+head) + 100% Head-bone hair attachment export
+    // 3. One-click VRM Humanoid auto-rig (Smart Mesh whole-body direct cloud rig or bald+Head-hair split) + Unity/UniVRM package
     if (pathname === '/api/node-graph/export-rigged' && req.method === 'POST') {
       if (rigExportBusy) {
         sendJson(409, {error: '已有 VRM 绑骨导出任务正在执行中，请等待当前任务完成后再试。'});
@@ -610,8 +664,20 @@ export async function handleNodeGraphRequest(req, res, pathname) {
         const parts = connectedAssemblyMeshes(g, assemblyNodeId || null);
         if (!parts.length) throw Error('合体导出节点尚未接入任何已生成的 3D 部件');
 
-        const {fbxBytes, glbBytes, blendBytes, engine, fallbackReason} = await runGraphRigExportBlender(rawKit, assemblyNodeId);
+        // Direct cloud rig optimization: single non-hair whole-body part with a live Tripo modelId skips re-upload
+        const HAIR_RE = /(头发|发饰|假发|刘海|hair|wig|bangs|ponytail|twintail)/i;
+        let directCloudModelId = '';
+        if (parts.length === 1 && !HAIR_RE.test(String(parts[0].partLabel || ''))) {
+          directCloudModelId = String(parts[0].candidate?.tripoModelId || '').trim().toLowerCase();
+        }
+
+        const {fbxBytes, glbBytes, blendBytes, metaBytes, engine, fallbackReason} = await runGraphRigExportBlender(
+          rawKit,
+          assemblyNodeId,
+          directCloudModelId
+        );
         const safeBase = ((p.name || 'character').replace(/[\\/:*?"<>|\x00-\x1f]+/g, '_').trim().slice(0, 80) || 'character');
+        const guideBytes = Buffer.from(buildUnityUniVrmGuideMd(safeBase, engine), 'utf8');
 
         const sessCandidates = [
           process.env.MORPHOGEM_SESSION_FILE,
@@ -628,6 +694,8 @@ export async function handleNodeGraphRequest(req, res, pathname) {
                 atomicWrite(path.join(expDir, `${safeBase}-vrm-rigged.fbx`), fbxBytes),
                 atomicWrite(path.join(expDir, `${safeBase}-vrm-rigged.glb`), glbBytes),
                 atomicWrite(path.join(expDir, `${safeBase}-vrm-rigged.blend`), blendBytes),
+                atomicWrite(path.join(expDir, 'vrm_humanoid_meta.json'), metaBytes),
+                atomicWrite(path.join(expDir, 'UNITY_UNIVRM_GUIDE.md'), guideBytes),
               ]);
               break;
             }
@@ -640,6 +708,8 @@ export async function handleNodeGraphRequest(req, res, pathname) {
           [`${safeBase}-vrm-rigged.fbx`]: new Uint8Array(fbxBytes),
           [`${safeBase}-vrm-rigged.glb`]: new Uint8Array(glbBytes),
           [`${safeBase}-vrm-rigged.blend`]: new Uint8Array(blendBytes),
+          'vrm_humanoid_meta.json': new Uint8Array(metaBytes),
+          'UNITY_UNIVRM_GUIDE.md': new Uint8Array(guideBytes),
         });
         const zipBuf = Buffer.from(await zipBlob.arrayBuffer());
         res.writeHead(200, {

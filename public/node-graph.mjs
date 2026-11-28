@@ -293,7 +293,7 @@ export function createTemplateGraph(preset = 'standard_split') {
   nodes.push(style);
 
   const assembly = createNode('assembly_export', 1170, 260, {
-    materialMode: preset === 'standard_split' ? 'mtoon' : 'pbr',
+    materialMode: (preset === 'standard_split' || preset === 'vrm_smart_doll' || preset === 'vrm_smart_whole') ? 'mtoon' : 'pbr',
     targetHeight: preset === 'single_prop' ? 1.0 : 1.65,
   });
 
@@ -301,25 +301,83 @@ export function createTemplateGraph(preset = 'standard_split') {
     ? [
         {partName: '主体物件', promptHint: '保持正交无透视四视图，上下像素高度严格对齐', pose: 'natural', quality: 'high', polyFaces: 2000000, tex: 4096},
       ]
-    : preset === 'mask_custom_split'
+    : preset === 'vrm_smart_whole'
       ? [
-          {partName: 'Mask拆出部件 A', promptHint: '严格仅拆出 Mask 高亮/指定颜色覆盖的独立部件，补全被遮挡背面', pose: 'natural', quality: 'high', polyFaces: 2000000, tex: 4096, removeLighting: true, wireMask: true, maskMode: 'auto'},
-          {partName: '剩余主体部件 B', promptHint: '剥离已由部件 A 拆出的外层部件，补全内层完整结构', pose: 't', quality: 'high', polyFaces: 3000000, tex: 8192, removeLighting: true},
+          {
+            partName: '全身可动角色（T-Pose）',
+            promptHint: 'VRM 娃娃整体直出：标准对称 T 姿势（双臂水平展开、双腿并拢直立），保持干净正交四视图以便 Smart Mesh 四边面重拓扑与 Tripo Auto Rig 自动绑骨',
+            pose: 't',
+            quality: 'smart',
+            aiModel: 'P2.0',
+            smartTopology: 'quad',
+            smartUv: true,
+            autoRetexture: true,
+            polyFaces: 25000,
+            tex: 4096,
+            removeLighting: true,
+          },
         ]
-      : preset === 'deluxe_composite'
+      : preset === 'vrm_smart_doll'
         ? [
-            {partName: '无发裸脸', promptHint: '剥离全部头发与刘海遮挡，保留完整光头头骨、五官与双耳', pose: 'natural', quality: 'high', polyFaces: 1000000, tex: 4096, removeLighting: true},
-            {partName: '独立头发与发饰', promptHint: '仅保留前后完整发型与发饰，内部头模挖空不画脸部皮肤', pose: 'natural', quality: 'high', polyFaces: 3000000, tex: 8192, removeLighting: true},
-            {partName: '上衣与肩甲', promptHint: 'T姿势展开双臂，剥离头发与下裙遮挡', pose: 't', quality: 'high', polyFaces: 2000000, tex: 8192},
-            {partName: '下裙与鞋履', promptHint: '完整下装与鞋靴结构', pose: 't', quality: 'high', polyFaces: 2000000, tex: 4096},
-            {partName: '背部翅膀', promptHint: '独立拆出对称完整的翅膀结构，去除人物身体遮挡', pose: 'natural', quality: 'high', polyFaces: 2000000, tex: 4096},
-            {partName: '主武器', promptHint: '独立垂直或水平正交摆放，结构清晰对称', pose: 'natural', quality: 'smart', polyFaces: 15000, tex: 4096},
+            {
+              partName: '无发裸脸',
+              promptHint: '剥离全部头发与刘海遮挡，保留完整光头头骨、精致二次元五官与双耳（Smart Mesh 四边面，适配 VRM 表情与绑骨）',
+              pose: 'natural',
+              quality: 'smart',
+              aiModel: 'P2.0',
+              smartTopology: 'quad',
+              smartUv: true,
+              autoRetexture: true,
+              polyFaces: 12000,
+              tex: 4096,
+              removeLighting: true,
+            },
+            {
+              partName: '独立头发与发饰',
+              promptHint: '仅保留完整前后发与头饰，挖空脸部与颈部皮肤（Smart Mesh 独立挂回 Head 骨骼，适配 VRM SpringBone 头发飘动）',
+              pose: 'natural',
+              quality: 'smart',
+              aiModel: 'P2.0',
+              smartTopology: 'quad',
+              smartUv: true,
+              autoRetexture: true,
+              polyFaces: 18000,
+              tex: 4096,
+              removeLighting: true,
+            },
+            {
+              partName: '服装身体',
+              promptHint: '无头标准对称 T 姿势完整服装与躯干四肢（双腿直立不交叉，含颈部柱体，Smart Mesh 四边面以供 Tripo Auto Rig 干净绑骨）',
+              pose: 't',
+              quality: 'smart',
+              aiModel: 'P2.0',
+              smartTopology: 'quad',
+              smartUv: true,
+              autoRetexture: true,
+              polyFaces: 25000,
+              tex: 4096,
+              removeLighting: true,
+            },
           ]
-        : [
-            {partName: '无发裸脸', promptHint: '剥离全部头发与刘海遮挡，保留完整光头头骨、精致二次元五官与双耳', pose: 'natural', quality: 'high', polyFaces: 1000000, tex: 4096, removeLighting: true},
-            {partName: '独立头发与发饰', promptHint: '仅保留完整前后发与头饰，挖空脸部与颈部皮肤', pose: 'natural', quality: 'high', polyFaces: 3000000, tex: 4096, removeLighting: true},
-            {partName: '服装身体', promptHint: '无头T姿势完整服装与躯干四肢（含颈部柱体以便衔接头部）', pose: 't', quality: 'high', polyFaces: 3000000, tex: 8192, removeLighting: true},
-          ];
+        : preset === 'mask_custom_split'
+          ? [
+              {partName: 'Mask拆出部件 A', promptHint: '严格仅拆出 Mask 高亮/指定颜色覆盖的独立部件，补全被遮挡背面', pose: 'natural', quality: 'high', polyFaces: 2000000, tex: 4096, removeLighting: true, wireMask: true, maskMode: 'auto'},
+              {partName: '剩余主体部件 B', promptHint: '剥离已由部件 A 拆出的外层部件，补全内层完整结构', pose: 't', quality: 'high', polyFaces: 3000000, tex: 8192, removeLighting: true},
+            ]
+          : preset === 'deluxe_composite'
+            ? [
+                {partName: '无发裸脸', promptHint: '剥离全部头发与刘海遮挡，保留完整光头头骨、五官与双耳', pose: 'natural', quality: 'high', polyFaces: 1000000, tex: 4096, removeLighting: true},
+                {partName: '独立头发与发饰', promptHint: '仅保留前后完整发型与发饰，内部头模挖空不画脸部皮肤', pose: 'natural', quality: 'high', polyFaces: 3000000, tex: 8192, removeLighting: true},
+                {partName: '上衣与肩甲', promptHint: 'T姿势展开双臂，剥离头发与下裙遮挡', pose: 't', quality: 'high', polyFaces: 2000000, tex: 8192},
+                {partName: '下裙与鞋履', promptHint: '完整下装与鞋靴结构', pose: 't', quality: 'high', polyFaces: 2000000, tex: 4096},
+                {partName: '背部翅膀', promptHint: '独立拆出对称完整的翅膀结构，去除人物身体遮挡', pose: 'natural', quality: 'high', polyFaces: 2000000, tex: 4096},
+                {partName: '主武器', promptHint: '独立垂直或水平正交摆放，结构清晰对称', pose: 'natural', quality: 'smart', polyFaces: 15000, tex: 4096},
+              ]
+            : [
+                {partName: '无发裸脸', promptHint: '剥离全部头发与刘海遮挡，保留完整光头头骨、精致二次元五官与双耳', pose: 'natural', quality: 'high', polyFaces: 1000000, tex: 4096, removeLighting: true},
+                {partName: '独立头发与发饰', promptHint: '仅保留完整前后发与头饰，挖空脸部与颈部皮肤', pose: 'natural', quality: 'high', polyFaces: 3000000, tex: 4096, removeLighting: true},
+                {partName: '服装身体', promptHint: '无头T姿势完整服装与躯干四肢（含颈部柱体以便衔接头部）', pose: 't', quality: 'high', polyFaces: 3000000, tex: 8192, removeLighting: true},
+              ];
 
   const rowGap = 285;
   partDefs.forEach((def, i) => {
@@ -334,6 +392,10 @@ export function createTemplateGraph(preset = 'standard_split') {
     const tm = createNode('tripo_mesh', 790, y, {
       title: `Tripo · ${def.partName}`,
       quality: def.quality,
+      aiModel: def.aiModel,
+      smartTopology: def.smartTopology,
+      smartUv: def.smartUv,
+      autoRetexture: def.autoRetexture,
       polyFaces: def.polyFaces,
       textureSize: def.tex || 4096,
       removeLighting: Boolean(def.removeLighting),
@@ -348,7 +410,7 @@ export function createTemplateGraph(preset = 'standard_split') {
     connect(tm.id, 'mesh', assembly.id, 'meshes');
   });
 
-  if (preset !== 'single_prop') {
+  if (preset !== 'single_prop' && preset !== 'vrm_smart_whole') {
     const balY = 60 + partDefs.length * rowGap;
     const bal = createNode('balance_views', 410, balY, {pose: 't'});
     nodes.push(bal);
