@@ -2374,6 +2374,242 @@ def test_export_boundaries() -> dict:
     return {"mockCli": True, "psdReadback": True, "invalidMetadata": True}
 
 
+def test_s_tier_fidelity_tools() -> dict:
+    """Unit & integration tests for S-tier clean-room fidelity tools:
+      1. k2d_imaging.restore_visible_from_orig (EDT lock to orig + boundary bias + silhouette preservation)
+      2. k2d_imaging.extend_underlap_edt (isotropic EDT seam extension confined inside occluder)
+      3. slice_layers.py Pass-2 cross-order `restoreFromOrig` + `underlap` in cut_plan.json
+      4. audit_rig.py `fidelityDiagnostics` & `--strict-fidelity` (imprint, blur, dark inflation, closed-loop fix)
+    """
+    print("[9/9] Testing S-tier pixel restore, EDT underlap & imprint/brushwork fidelity audits ...")
+    import audit_rig  # noqa: E402
+    import k2d_imaging  # noqa: E402
+
+    # ---- 1. Direct restore_visible_from_orig test ----
+    h, w = 256, 256
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    # Textured warm skin master (fine painterly strokes + gentle shading)
+    tex = 12.0 * np.sin(xx * 0.45) * np.cos(yy * 0.35) + 6.0 * np.sin((xx + yy) * 0.6)
+    orig = np.full((h, w, 3), 255.0, dtype=np.float32)
+    face_mask = ((xx - 128.0) / 76.0) ** 2 + ((yy - 134.0) / 88.0) ** 2 <= 1.0
+    orig[face_mask, 0] = np.clip(226.0 + tex[face_mask], 0, 255)
+    orig[face_mask, 1] = np.clip(192.0 + tex[face_mask] * 0.8, 0, 255)
+    orig[face_mask, 2] = np.clip(174.0 + tex[face_mask] * 0.7, 0, 255)
+    # Paint dark bangs on upper forehead of orig (occluded in real character)
+    bangs_mask = face_mask & (yy < 110.0) & (np.abs(xx - 128.0) < 58.0)
+    orig[bangs_mask] = np.array([58.0, 52.0, 74.0], dtype=np.float32)
+    orig_u8 = np.clip(np.round(orig), 0, 255).astype(np.uint8)
+
+    # Simulated AI-decomposed face layer: clean inpainted skin under bangs, BUT blurred + darkened smudge on exposed cheek
+    ai_face = np.zeros((h, w, 4), dtype=np.uint8)
+    ai_face[face_mask, 0] = 214  # -12 tone offset + flat (blurred brushwork)
+    ai_face[face_mask, 1] = 180
+    ai_face[face_mask, 2] = 162
+    ai_face[face_mask, 3] = 255
+    # Add muddy dark smudge on exposed lower cheek (y in [145, 195], x in [95, 165])
+    smudge = face_mask & (yy >= 145) & (yy <= 195) & (xx >= 95) & (xx <= 165)
+    ai_face[smudge, :3] = np.array([28, 24, 22], dtype=np.uint8)
+
+    restored = k2d_imaging.restore_visible_from_orig(
+        ai_face, orig_u8, bangs_mask, pad_px=2.0, feather_px=5.0, edge_margin_px=1.0, align_sigma=10.0
+    )
+    # Exposed cheek interior must lock back 100% to orig (smudge gone, texture restored)
+    cheek_mae = float(np.abs(restored[smudge, :3].astype(np.float32) - orig_u8[smudge].astype(np.float32)).mean())
+    assert cheek_mae < 0.1, f"Expected exposed cheek locked back to orig, got MAE={cheek_mae}"
+    # Occluded forehead under bangs must keep clean skin (NOT copy dark bangs from orig)
+    deep_occ = bangs_mask & (yy < 96) & (np.abs(xx - 128) < 40)
+    occ_mean_r = float(restored[deep_occ, 0].mean())
+    assert occ_mean_r > 205.0, f"Occluded forehead leaked bangs or darkened unexpectedly: R={occ_mean_r}"
+    # Alpha must be preserved verbatim
+    assert np.array_equal(restored[:, :, 3], ai_face[:, :, 3]), "restore_visible_from_orig mutated layer alpha"
+
+    # ---- 2. Direct extend_underlap_edt test ----
+    neck = np.zeros((h, w, 4), dtype=np.uint8)
+    neck[180:235, 108:148, :3] = np.array([224, 188, 170], dtype=np.uint8)
+    neck[180:235, 108:148, 3] = 255
+    jaw_occ = np.zeros((h, w), dtype=np.float32)
+    jaw_occ[130:190, 96:160] = 1.0
+    neck_ext = k2d_imaging.extend_underlap_edt(neck, jaw_occ, max_px=24.0, feather_px=4.0)
+    # Extended 16px upward inside jaw_occ -> fully opaque with exact neck skin tone
+    assert int(neck_ext[164, 128, 3]) >= 250, f"Expected underlap solid 16px inside occ, got {neck_ext[164, 128, 3]}"
+    assert tuple(int(v) for v in neck_ext[164, 128, :3]) == (224, 188, 170)
+    # Beyond reach (y=148 -> 32px away > 24px) must remain transparent
+    assert int(neck_ext[148, 128, 3]) == 0, f"Underlap leaked past max_px: {neck_ext[148, 128, 3]}"
+    # Outside jaw_occ horizontally (x=80) must never gain opacity
+    assert int(neck_ext[170, 80, 3]) == 0, "Underlap leaked outside occluder mask"
+
+    # ---- 3. End-to-end slice_layers (cross-order restoreFromOrig + underlap) & audit_rig fidelityDiagnostics ----
+    with tempfile.TemporaryDirectory(prefix="mgem_s_tier_") as td:
+        cdir = Path(td) / "fidelity-char"
+        gdir = cdir / "generated"
+        gdir.mkdir(parents=True, exist_ok=True)
+
+        # Build front bangs RGBA & back hair (first imprinted, later clean)
+        bangs_rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        strand_pat = 34.0 * np.sin(xx * 0.55) + 18.0 * np.cos(yy * 0.25)
+        bangs_box = (yy >= 45) & (yy < 120) & (xx >= 66) & (xx < 190)
+        bangs_rgba[bangs_box, 0] = np.clip(64 + strand_pat[bangs_box], 10, 240).astype(np.uint8)
+        bangs_rgba[bangs_box, 1] = np.clip(58 + strand_pat[bangs_box], 10, 240).astype(np.uint8)
+        bangs_rgba[bangs_box, 2] = np.clip(86 + strand_pat[bangs_box], 10, 240).astype(np.uint8)
+        bangs_rgba[bangs_box, 3] = 255
+
+        # Composite base_neutral = back hair -> neck -> face_orig -> bangs
+        back_clean = np.zeros((h, w, 4), dtype=np.uint8)
+        bh_box = (yy >= 35) & (yy < 220) & (xx >= 52) & (xx < 204)
+        back_clean[bh_box, :3] = np.array([62, 56, 82], dtype=np.uint8)
+        back_clean[bh_box, 3] = 255
+
+        # Bad back hair: imprints bangs strand pattern directly onto back hair!
+        back_imprinted = back_clean.copy()
+        back_imprinted[bangs_box, :3] = bangs_rgba[bangs_box, :3]
+
+        base_comp = np.full((h, w, 3), 255.0, dtype=np.float32)
+        for lay_rgba in (back_clean, neck, np.dstack([orig_u8, face_mask.astype(np.uint8) * 255]), bangs_rgba):
+            a = lay_rgba[:, :, 3:4].astype(np.float32) / 255.0
+            base_comp = lay_rgba[:, :, :3].astype(np.float32) * a + base_comp * (1.0 - a)
+        base_comp_u8 = np.clip(np.round(base_comp), 0, 255).astype(np.uint8)
+
+        Image.fromarray(base_comp_u8, "RGB").save(str(gdir / "base_neutral.png"), format="PNG")
+        Image.fromarray(ai_face, "RGBA").save(str(gdir / "ai_face.png"), format="PNG")
+        Image.fromarray(neck, "RGBA").save(str(gdir / "neck.png"), format="PNG")
+        Image.fromarray(bangs_rgba, "RGBA").save(str(gdir / "bangs.png"), format="PNG")
+        Image.fromarray(back_imprinted, "RGBA").save(str(gdir / "back_bad.png"), format="PNG")
+        Image.fromarray(back_clean, "RGBA").save(str(gdir / "back_clean.png"), format="PNG")
+
+        # 3a. Slice WITHOUT restoreFromOrig + imprinted back hair -> audit_rig --strict-fidelity MUST catch both!
+        bad_plan = {
+            "sources": {
+                "base": "generated/base_neutral.png",
+                "face_ai": "generated/ai_face.png",
+                "neck": "generated/neck.png",
+                "bangs": "generated/bangs.png",
+                "back_bad": "generated/back_bad.png",
+            },
+            "layers": [
+                {"id": "hair_back", "source": "back_bad"},
+                {"id": "neck", "source": "neck"},
+                {"id": "face_base", "source": "face_ai"},
+                {"id": "hair_front", "source": "bangs"},
+            ],
+        }
+        (cdir / "cut_plan_bad.json").write_text(json.dumps(bad_plan, indent=2), encoding="utf-8")
+
+        dummy_bbox = {"x": 0, "y": 0, "width": 10, "height": 10}
+        rig_doc = {
+            "version": "1.0",
+            "characterId": "fidelity-char",
+            "name": "Fidelity Test",
+            "canvas": {"width": w, "height": h},
+            "bones": [{"id": "root", "name": "Root", "parentId": None, "pivot": {"x": 128, "y": 240}, "bindings": []}],
+            "layers": [
+                {"id": "hair_back", "cubismId": "ArtMeshHairBack", "name": "Hair Back", "group": "Hair",
+                 "src": "layers/hair_back.png", "zIndex": 10, "depth": -0.4, "bbox": dummy_bbox,
+                 "pivot": {"x": 128, "y": 120}, "boneId": "root", "meshGrid": [4, 4], "defaultVisible": True, "bindings": []},
+                {"id": "neck", "cubismId": "ArtMeshNeck", "name": "Neck", "group": "Body",
+                 "src": "layers/neck.png", "zIndex": 20, "depth": 0.0, "bbox": dummy_bbox,
+                 "pivot": {"x": 128, "y": 200}, "boneId": "root", "meshGrid": [4, 4], "defaultVisible": True, "bindings": []},
+                {"id": "face_base", "cubismId": "ArtMeshFace", "name": "Face", "group": "Face",
+                 "src": "layers/face_base.png", "zIndex": 30, "depth": 0.3, "bbox": dummy_bbox,
+                 "pivot": {"x": 128, "y": 134}, "boneId": "root", "meshGrid": [6, 6], "defaultVisible": True, "bindings": []},
+                {"id": "hair_front", "cubismId": "ArtMeshHairFront", "name": "Hair Front", "group": "Hair",
+                 "src": "layers/hair_front.png", "zIndex": 40, "depth": 0.7, "bbox": dummy_bbox,
+                 "pivot": {"x": 128, "y": 80}, "boneId": "root", "meshGrid": [4, 4], "defaultVisible": True, "bindings": []},
+            ],
+            "parameters": [{"id": "ParamBreath", "name": "Breath", "group": "Body", "min": 0, "max": 1, "default": 0}],
+            "physics": [],
+            "expressions": [{"id": "neutral", "name": "Neutral", "params": {"ParamBreath": 0}}],
+            "motions": [{
+                "id": "idle", "name": "Idle", "category": "idle", "loop": True, "duration": 2.0,
+                "keyframes": [
+                    {"time": 0.0, "params": {"ParamBreath": 0}},
+                    {"time": 1.0, "params": {"ParamBreath": 1}},
+                    {"time": 2.0, "params": {"ParamBreath": 0}},
+                ],
+            }],
+        }
+        (cdir / "rig.json").write_text(json.dumps(rig_doc, indent=2), encoding="utf-8")
+
+        run_cli(
+            LIVE2D_DIR / "slice_layers.py",
+            ["--character-dir", str(cdir), "--plan", str(cdir / "cut_plan_bad.json"), "--update-rig"],
+        )
+        bad_rc, bad_aud_out, _ = run_cli(
+            LIVE2D_DIR / "audit_rig.py",
+            ["--character-dir", str(cdir), "--strict-fidelity", "--json"],
+            expect_ok=False,
+        )
+        assert bad_rc == 1, f"Expected --strict-fidelity exit 1 on imprinted+blurred rig, got {bad_rc}"
+        bad_manifest = json.loads(bad_aud_out)
+        fd_bad = bad_manifest["fidelityDiagnostics"]
+        assert fd_bad["imprintCorrelation"]["ok"] is False, f"Expected imprint failure: {fd_bad['imprintCorrelation']}"
+        assert fd_bad["imprintCorrelation"]["maxImprintCorr"] > 0.72
+        assert fd_bad["visibleTextureFidelity"]["ok"] is False, f"Expected texture/dark failure: {fd_bad['visibleTextureFidelity']}"
+        assert "face_base" in fd_bad["visibleTextureFidelity"]["flaggedLayers"]
+
+        # 3b. Fix with clean isolated back hair + Pass-2 cross-order restoreFromOrig + underlap -> MUST PASS!
+        good_plan = {
+            "sources": {
+                "base": "generated/base_neutral.png",
+                "face_ai": "generated/ai_face.png",
+                "neck": "generated/neck.png",
+                "bangs": "generated/bangs.png",
+                "back_clean": "generated/back_clean.png",
+            },
+            "layers": [
+                {"id": "hair_back", "source": "back_clean"},
+                {
+                    "id": "neck",
+                    "source": "neck",
+                    "restoreFromOrig": {"source": "base", "occluders": ["layer:face_base"]},
+                    "underlap": {"into": ["layer:face_base"], "px": 20, "feather": 4},
+                },
+                {
+                    "id": "face_base",
+                    "source": "face_ai",
+                    "restoreFromOrig": {"source": "base", "occluders": ["layer:hair_front"], "pad": 2, "feather": 5},
+                },
+                {"id": "hair_front", "source": "bangs"},
+            ],
+        }
+        (cdir / "cut_plan_good.json").write_text(json.dumps(good_plan, indent=2), encoding="utf-8")
+        _, sl_good_out, _ = run_cli(
+            LIVE2D_DIR / "slice_layers.py",
+            ["--character-dir", str(cdir), "--plan", str(cdir / "cut_plan_good.json"), "--update-rig"],
+        )
+        sl_good = json.loads(sl_good_out)
+        assert sl_good["ok"] is True
+        by_sl = {r["id"]: r for r in sl_good["layers"]}
+        assert by_sl["face_base"].get("restoredFrom") == "base"
+        assert by_sl["neck"].get("underlapPx") == 20.0
+        # Neck bbox top moved upward into face_base (was y=180 - 4 pad = 176, now <= 160)
+        assert by_sl["neck"]["bbox"]["y"] <= 160, f"Expected neck underlap extended upward, bbox={by_sl['neck']['bbox']}"
+
+        good_rc, good_aud_out, _ = run_cli(
+            LIVE2D_DIR / "audit_rig.py",
+            ["--character-dir", str(cdir), "--strict-fidelity", "--json"],
+        )
+        assert good_rc == 0, f"Expected --strict-fidelity exit 0 after restore+clean back hair, got {good_rc}"
+        good_manifest = json.loads(good_aud_out)
+        fd_good = good_manifest["fidelityDiagnostics"]
+        assert fd_good["warningCount"] == 0, f"Expected 0 fidelity warnings, got {fd_good['warnings']}"
+        assert fd_good["imprintCorrelation"]["ok"] is True
+        assert fd_good["visibleTextureFidelity"]["ok"] is True
+
+        print(
+            f"  PASS S-tier fidelity tools: restore(cheekMAE={cheek_mae:.3f}, occR={occ_mean_r:.1f}), "
+            f"underlap(y={by_sl['neck']['bbox']['y']}), "
+            f"audit(badCorr={fd_bad['imprintCorrelation']['maxImprintCorr']:.3f}->good={fd_good['imprintCorrelation']['maxImprintCorr']:.3f}, "
+            f"strict-fidelity=1->0)"
+        )
+        return {
+            "restoreCheekMae": round(cheek_mae, 4),
+            "badImprintCorr": fd_bad["imprintCorrelation"]["maxImprintCorr"],
+            "goodImprintCorr": fd_good["imprintCorrelation"]["maxImprintCorr"],
+            "neckUnderlapTopY": by_sl["neck"]["bbox"]["y"],
+            "strictFidelityFixed": True,
+        }
+
+
 def main() -> int:
     _configure_stdio_utf8()
     results = {
@@ -2385,6 +2621,7 @@ def main() -> int:
         "skillTemplates": test_skill_templates(),
         "package2OverlapOwnershipCapability": test_package2_overlap_ownership_capability(),
         "package3StabilityAndGuards": test_package3_stability_and_guards(),
+        "sTierFidelityTools": test_s_tier_fidelity_tools(),
     }
     print("\nALL TESTS PASSED:")
     print(json.dumps(results, indent=2, ensure_ascii=False))

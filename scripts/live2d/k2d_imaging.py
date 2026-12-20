@@ -898,3 +898,156 @@ def extract_diff_patch(
     alpha_u8 = np.clip(np.round(alpha * 255.0), 0, 255).astype(np.uint8)
     patch = np.dstack([aligned_rgb.astype(np.uint8), alpha_u8])
     return bleed_transparent_rgb(patch)
+
+
+def restore_visible_from_orig(
+    rgba: np.ndarray,
+    orig_rgb: np.ndarray,
+    occluder_mask: np.ndarray | None = None,
+    *,
+    pad_px: float = 2.0,
+    feather_px: float = 5.0,
+    edge_margin_px: float = 1.0,
+    occ_thresh: float = 0.05,
+    align_sigma: float = 12.0,
+    align_bias: bool = True,
+) -> np.ndarray:
+    """Lock unoccluded interior RGB of a sliced layer back to the original master artwork.
+
+    Uses an Euclidean distance transform (EDT) from the resting occluder union:
+      - `d <= pad_px`: keeps AI-inpainted / decomposed layer RGB verbatim.
+      - `pad_px < d < pad_px + feather_px`: smoothstep transitions from layer RGB to `orig_rgb`.
+      - `d >= pad_px + feather_px`: locks RGB 100% back to `orig_rgb` (preventing AI skin
+        muddying, brushwork blur, or color drift on exposed regions).
+      - Preserves layer alpha and outer silhouette anti-aliased rims (`d_edge <= edge_margin_px`).
+      - Optionally propagates a clamped low-frequency color-bias correction across the occluder
+        seam so AI-inpainted regions blend into `orig_rgb` without a step edge.
+    """
+    if not isinstance(rgba, np.ndarray) or rgba.ndim != 3 or rgba.shape[2] != 4:
+        raise ValueError(f"restore_visible_from_orig expects HxWx4 RGBA array, got {getattr(rgba, 'shape', None)}")
+    if not isinstance(orig_rgb, np.ndarray) or orig_rgb.ndim != 3 or orig_rgb.shape[2] not in (3, 4):
+        raise ValueError(f"orig_rgb must be HxWx3 or HxWx4 array, got {getattr(orig_rgb, 'shape', None)}")
+
+    h, w = rgba.shape[:2]
+    orig_src = orig_rgb[:, :, :3]
+    if orig_src.shape[:2] != (h, w):
+        orig_src = cv2.resize(orig_src, (w, h), interpolation=cv2.INTER_LANCZOS4)
+
+    layer_rgb = rgba[:, :, :3].astype(np.float32)
+    orig_f = orig_src.astype(np.float32)
+    alpha_u8 = rgba[:, :, 3].copy()
+    alpha_f = alpha_u8.astype(np.float32) / 255.0
+
+    fg_bin = alpha_f >= 0.5
+    if not bool(fg_bin.any()):
+        return rgba.copy()
+
+    pad = max(0.0, float(pad_px))
+    feather = max(1e-3, float(feather_px))
+
+    if occluder_mask is not None:
+        occ_f = _as_mask_2d(occluder_mask, (h, w), "occluder_mask")
+        occ_bin = occ_f >= float(occ_thresh)
+    else:
+        occ_bin = np.zeros((h, w), dtype=bool)
+
+    has_occ = bool(occ_bin.any())
+    if has_occ:
+        d_occ = cv2.distanceTransform((~occ_bin).astype(np.uint8), cv2.DIST_L2, 5)
+    else:
+        d_occ = np.full((h, w), pad + feather + 10.0, dtype=np.float32)
+
+    t = np.clip((d_occ - pad) / feather, 0.0, 1.0)
+    w_orig = t * t * (3.0 - 2.0 * t)
+
+    edge_m = max(0.0, float(edge_margin_px))
+    if edge_m > 0.0 and bool((~fg_bin).any()):
+        d_edge = cv2.distanceTransform(fg_bin.astype(np.uint8), cv2.DIST_L2, 5)
+        interior_ok = fg_bin & (d_edge > edge_m)
+    else:
+        interior_ok = fg_bin
+
+    w_orig = np.where(interior_ok, w_orig, 0.0).astype(np.float32)
+
+    layer_aligned = layer_rgb
+    sigma = float(align_sigma)
+    if align_bias and has_occ and sigma > 0.0:
+        # Estimate smooth low-frequency color delta on a clean collar just outside the occluder.
+        collar_outer = pad + feather + max(6.0, sigma)
+        collar = interior_ok & (alpha_f >= 0.9) & (d_occ >= pad) & (d_occ <= collar_outer)
+        if int(collar.sum()) >= 16:
+            c_w = collar.astype(np.float32)
+            delta = (orig_f - layer_rgb) * c_w[:, :, None]
+            num = cv2.GaussianBlur(delta, (0, 0), sigma)
+            den = cv2.GaussianBlur(c_w, (0, 0), sigma)
+            # Only apply where Gaussian support is confident; clamp per-channel bias to prevent tint drift.
+            bias = np.where(den[:, :, None] > 1e-3, num / np.maximum(den[:, :, None], 1e-3), 0.0)
+            conf = np.clip(den / 0.08, 0.0, 1.0)[:, :, None]
+            bias = np.clip(bias, -28.0, 28.0) * conf
+            layer_aligned = np.clip(layer_rgb + bias, 0.0, 255.0)
+
+    out_rgb = layer_aligned * (1.0 - w_orig[:, :, None]) + orig_f * w_orig[:, :, None]
+    out_rgb_u8 = np.clip(np.round(out_rgb), 0, 255).astype(np.uint8)
+    return bleed_transparent_rgb(np.dstack([out_rgb_u8, alpha_u8]))
+
+
+def extend_underlap_edt(
+    rgba: np.ndarray,
+    occluder_mask: np.ndarray,
+    *,
+    max_px: float = 12.0,
+    feather_px: float = 1.5,
+    opaque_at: float = 0.5,
+) -> np.ndarray:
+    """Extend a layer seamlessly inside an occluding region via isotropic EDT nearest-neighbor.
+
+    Ideal for preventing 1-3px seam gaps during head turns or breathing (e.g. extending a
+    neck top 40-56px under `face_base`, or extending garment seams 8px under an overlapping limb).
+    Never grows outside `occluder_mask` and leaves already-opaque layer pixels untouched.
+    """
+    if not isinstance(rgba, np.ndarray) or rgba.ndim != 3 or rgba.shape[2] != 4:
+        raise ValueError(f"extend_underlap_edt expects HxWx4 RGBA array, got {getattr(rgba, 'shape', None)}")
+
+    h, w = rgba.shape[:2]
+    reach = max(0.0, float(max_px))
+    if reach <= 0.0:
+        return rgba.copy()
+
+    occ_f = _as_mask_2d(occluder_mask, (h, w), "occluder_mask")
+    if not bool((occ_f > 1e-3).any()):
+        return rgba.copy()
+
+    alpha_f = rgba[:, :, 3].astype(np.float32) / 255.0
+    thr = float(opaque_at) / 255.0 if opaque_at > 1.0 else float(opaque_at)
+    src_bin = alpha_f >= thr
+    if not bool(src_bin.any()):
+        return rgba.copy()
+
+    dist, labels = cv2.distanceTransformWithLabels(
+        (~src_bin).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL
+    )
+    sy, sx = np.where(src_bin)
+    idx = np.clip(labels - 1, 0, len(sy) - 1)
+    nearest_rgb = rgba[sy[idx], sx[idx], :3].astype(np.float32)
+
+    feather = max(0.0, min(reach, float(feather_px)))
+    inner_reach = max(0.0, reach - feather)
+    if feather > 1e-3:
+        t = np.clip((dist - inner_reach) / feather, 0.0, 1.0)
+        falloff = 1.0 - (t * t * (3.0 - 2.0 * t))
+    else:
+        falloff = (dist <= reach).astype(np.float32)
+
+    ext_alpha = np.clip(falloff * occ_f, 0.0, 1.0)
+    new_alpha = np.maximum(alpha_f, ext_alpha)
+    gained = new_alpha > (alpha_f + 1e-4)
+
+    out_rgb = rgba[:, :, :3].astype(np.float32).copy()
+    if bool(gained.any()):
+        old_w = np.clip(alpha_f / np.maximum(new_alpha, 1e-5), 0.0, 1.0)
+        blended = out_rgb * old_w[:, :, None] + nearest_rgb * (1.0 - old_w[:, :, None])
+        out_rgb[gained] = blended[gained]
+
+    out_rgb_u8 = np.clip(np.round(out_rgb), 0, 255).astype(np.uint8)
+    out_a_u8 = np.clip(np.round(new_alpha * 255.0), 0, 255).astype(np.uint8)
+    return bleed_transparent_rgb(np.dstack([out_rgb_u8, out_a_u8]))

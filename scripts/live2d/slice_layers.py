@@ -51,6 +51,7 @@ from k2d_imaging import (  # noqa: E402
     bleed_transparent_rgb,
     configure_stdio_utf8,
     detect_fake_checkerboard,
+    extend_underlap_edt,
     extract_diff_patch,
     extract_fg_alpha,
     load_rgb,
@@ -58,6 +59,7 @@ from k2d_imaging import (  # noqa: E402
     on_background,
     punch_cavities,
     purify_sclera,
+    restore_visible_from_orig,
     save_rgba,
     split_left_right,
     tight_crop,
@@ -306,6 +308,105 @@ def slice_layer(spec: dict, ctx: Context, defaults: dict) -> tuple[np.ndarray, i
     return rgba, punched
 
 
+def _resolve_mask_union(
+    entries: object,
+    shape: tuple[int, int],
+    ctx: Context,
+    layer_id: str,
+    field_name: str,
+) -> np.ndarray | None:
+    """Resolve a single or list of `layer:<id>` references / mask dicts into a float32 union mask."""
+    if entries is None:
+        return None
+    items = entries if isinstance(entries, list) else [entries]
+    if not items:
+        return None
+    union = np.zeros(shape, dtype=np.float32)
+    for item in items:
+        if isinstance(item, str) and item.startswith("layer:"):
+            other = item.split(":", 1)[1]
+            if other not in ctx.layer_alpha:
+                raise PlanError(
+                    f"layer {layer_id}: {field_name} references unknown layer {item!r}"
+                )
+            m = ctx.layer_alpha[other]
+        elif isinstance(item, dict):
+            m = render_mask(item, shape, ctx)
+        else:
+            raise PlanError(f"layer {layer_id}: invalid {field_name} entry {item!r}")
+        union = np.maximum(union, m)
+    return union
+
+
+def apply_post_slice_refinements(
+    spec: dict,
+    rgba: np.ndarray,
+    ctx: Context,
+    defaults: dict,
+) -> tuple[np.ndarray, dict]:
+    """Run Pass-2 cross-layer refinements (`restoreFromOrig` / `underlap`) once all layer alphas exist."""
+    opt = {**defaults, **spec}
+    shape = rgba.shape[:2]
+    lid = str(spec["id"])
+    meta: dict = {}
+
+    # 1. Lock unoccluded interior RGB back to the original master artwork before underlap extension.
+    restore_cfg = opt.get("restoreFromOrig")
+    if restore_cfg is None and opt.get("restoreFrom") is not None:
+        restore_cfg = {
+            "source": opt["restoreFrom"],
+            "occluders": opt.get("restoreOccluders"),
+        }
+    if restore_cfg:
+        if restore_cfg is True:
+            rc: dict = {"source": "base"}
+        elif isinstance(restore_cfg, str):
+            rc = {"source": restore_cfg}
+        elif isinstance(restore_cfg, dict):
+            rc = dict(restore_cfg)
+        else:
+            raise PlanError(f"layer {lid}: invalid restoreFromOrig config {restore_cfg!r}")
+
+        orig_key = str(rc.get("source") or "base")
+        orig_rgb = ctx.source(orig_key)
+        occ_entries = rc.get("occluders", opt.get("restoreOccluders"))
+        occ_mask = _resolve_mask_union(occ_entries, shape, ctx, lid, "restoreOccluders")
+        rgba = restore_visible_from_orig(
+            rgba,
+            orig_rgb,
+            occ_mask,
+            pad_px=float(rc.get("pad", 2.0)),
+            feather_px=float(rc.get("feather", 5.0)),
+            edge_margin_px=float(rc.get("edgeMargin", 1.0)),
+            occ_thresh=float(rc.get("occThresh", 0.05)),
+            align_sigma=float(rc.get("alignSigma", 12.0)),
+            align_bias=bool(rc.get("alignBias", True)),
+        )
+        meta["restoredFrom"] = orig_key
+
+    # 2. Isotropic EDT underlap seam extension into specified occluders (inherits clean restored RGB).
+    underlap_cfg = opt.get("underlap")
+    if underlap_cfg:
+        if not isinstance(underlap_cfg, dict):
+            raise PlanError(f"layer {lid}: 'underlap' must be an object with 'into' and 'px'")
+        into_entries = underlap_cfg.get("into", underlap_cfg.get("occluders"))
+        occ_mask = _resolve_mask_union(into_entries, shape, ctx, lid, "underlap.into")
+        if occ_mask is None:
+            raise PlanError(f"layer {lid}: 'underlap' requires non-empty 'into' mask/layer reference(s)")
+        reach_px = float(underlap_cfg.get("px", 12.0))
+        feather_px = float(underlap_cfg.get("feather", 1.5))
+        rgba = extend_underlap_edt(
+            rgba,
+            occ_mask,
+            max_px=reach_px,
+            feather_px=feather_px,
+            opaque_at=float(underlap_cfg.get("opaqueAt", 0.5)),
+        )
+        meta["underlapPx"] = reach_px
+
+    return rgba, meta
+
+
 def main() -> int:
     configure_stdio_utf8()
     ap = argparse.ArgumentParser(
@@ -348,8 +449,17 @@ def main() -> int:
     preview_layers: list[tuple[np.ndarray, dict]] = []
 
     try:
+        # Pass 1: base slice all layers so ctx.layer_alpha is populated for cross-order refinements.
+        staged: list[tuple[dict, np.ndarray, int]] = []
         for spec in plan_layers:
             rgba, punched = slice_layer(spec, ctx, defaults)
+            staged.append((spec, rgba, punched))
+
+        # Pass 2: cross-layer restoreFromOrig & EDT underlap refinements (read Pass-1 alphas cleanly).
+        refined_alphas: dict[str, np.ndarray] = {}
+        for spec, rgba, punched in staged:
+            rgba, refine_meta = apply_post_slice_refinements(spec, rgba, ctx, defaults)
+            refined_alphas[spec["id"]] = rgba[:, :, 3].astype(np.float32) / 255.0
             if only and spec["id"] not in only:
                 continue
             pad = int({**defaults, **spec}.get("pad", 4))
@@ -361,8 +471,18 @@ def main() -> int:
             rel = f"layers/{spec['id']}.png"
             save_rgba(img, char_dir / rel)
             slices[spec["id"]] = {"src": rel, "bbox": bbox}
-            report.append({"id": spec["id"], "ok": True, "src": rel, "bbox": bbox, "cavitiesPunched": punched})
+            report.append(
+                {
+                    "id": spec["id"],
+                    "ok": True,
+                    "src": rel,
+                    "bbox": bbox,
+                    "cavitiesPunched": punched,
+                    **refine_meta,
+                }
+            )
             preview_layers.append((img, bbox))
+        ctx.layer_alpha.update(refined_alphas)
     except PlanError as exc:
         print(json.dumps({"ok": False, "error": str(exc), "done": report}, indent=2, ensure_ascii=False))
         return 1

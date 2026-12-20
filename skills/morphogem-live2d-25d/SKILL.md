@@ -32,12 +32,12 @@ description: MorphoGem 2.5D/Live2D 角色拆层、骨骼网格绑定、多视角
 |---|---|
 | `doctor.py` | 环境自检（Python ≥ 3.10、Pillow、NumPy、OpenCV、psd-tools、SciPy 状态与能力矩阵 JSON） |
 | `align_check.py` | FFT 相位相关平移漂移（`< 1.0px`）与锚区 MAE（`< 3.0`）校验，可选输出对比图与 `align_report.json` |
-| `slice_layers.py` | 支持「纯白底 0px 泛洪抠图 + 原生 RGBA 直通（自动拦截假棋盘格）」双模式；支持 `splitSide` 17→36 左右自动切分、`purifySclera` 眼白净化、`diffFrom`+`diffRoi` 锁外部 ECC 差分提取、去空腔与 `--update-rig` |
+| `slice_layers.py` | 支持「纯白底 0px 泛洪抠图 + 原生 RGBA 直通（自动拦截假棋盘格）」双模式；支持 `splitSide` 17→36 左右自动切分、`purifySclera` 眼白净化、`diffFrom`+`diffRoi` 锁外部 ECC 差分提取、去空腔、`restoreFromOrig`（EDT 可见区像素锁回母图原画）、`underlap`（各向同性 EDT 遮挡内延）与 `--update-rig` |
 | `build_morph.py` | 从多视角图（最多 9 视角，支持 AI 图与 MorphoGem 3D 视口渲染）构建 `multiview/head_morph.json`（TPS+DIS、`--tps-only` 纯 TPS 或纯 DIS 光流），并输出网格雅可比 `minJacobianDet` / `maxLaplacianPx` 与 50/50 对角组合 `diagonals` 自检 |
 | `build_lighting.py` | 生成单位化 `normal_map.png`（轮廓外严格 `(128,128,255)`）、`specular_mask.png`、校准 `depth_base.png`（轮廓外严格为 0） |
 | `pack_cubism_psd.py` | 支持 `--preset standard`（Cubism 分组 PSD）与 `--preset psd2live`（扁平规范英文层名 + `--all-visible` + 隐藏层警告），自动读回校验 |
 | `export_psd2live.py` | 一键打包 PSD2Live 规范 PSD，通过受信任的外部 CLI 编译 `.moc3` 与 `.model3.json`，缺少编译器或编译失败时输出 PSD 和操作说明 |
-| `audit_rig.py` | 11 项 0..100 自动打分审计器，生成/更新 `manifest.json`（同时写入 `cubismAudit`、`audit` 与 `stabilityDiagnostics` 4 大防呆体检），支持 `--strict --strict-stability --json` |
+| `audit_rig.py` | 11 项 0..100 自动打分审计器，生成/更新 `manifest.json`（同时写入 `cubismAudit`、`audit`、`stabilityDiagnostics` 4 大防呆体检与 `fidelityDiagnostics` 前景印痕相关性/无遮挡区笔触保真诊断），支持 `--strict --strict-stability --strict-fidelity --json` |
 | `qa_render_studio.mjs` | 零 npm 依赖无头 Edge/Chrome CDP 动态验收：输出 3×3 极限转头九宫格、全快捷表情网格、6 姿态互动压测板 `qa_stress_grid.png`、3D 亚克力拆层图、轮廓裁剪网格图与 `qa_report.json` |
 
 ---
@@ -115,7 +115,7 @@ description: MorphoGem 2.5D/Live2D 角色拆层、骨骼网格绑定、多视角
 
 先阅读 `references/rig-contract.md` 与 `references/layer-protocol.md`，基于 `templates/rig.skeleton.<humanoid|mascot>.json` 起草 `rig.json`：
 
-1. 编写 `cut_plan.json`（支持 `"splitSide": "right"|"left"` + `"splitCenterX"` 左右连通域自动拆件、`"purifySclera": true` 眼白净化、`"diffFrom"` + `"diffRoi"` 锁外部 ECC 表情差分提取、`"punchCavities": true` 去空腔），执行切层并回填 `bbox`：
+1. 编写 `cut_plan.json`（支持 `"splitSide": "right"|"left"` + `"splitCenterX"` 左右连通域自动拆件、`"purifySclera": true` 眼白净化、`"diffFrom"` + `"diffRoi"` 锁外部 ECC 表情差分提取、`"punchCavities": true` 去空腔、`"restoreFromOrig": {"source": "base", "occluders": ["layer:hair_front", ...]}` EDT 可见区锁回母图原画、`"underlap": {"into": ["layer:face_base"], "px": 48, "feather": 12}` 各向同性 EDT 遮挡内延），执行切层并回填 `bbox`：
    ```bash
    python "<MorphoGemRoot>/scripts/live2d/slice_layers.py" \
      --character-dir "<charDir>" --plan "<charDir>/cut_plan.json" --update-rig --preview
@@ -153,11 +153,11 @@ description: MorphoGem 2.5D/Live2D 角色拆层、骨骼网格绑定、多视角
    - 仅当最终映射名为 `mouth open`、`mouth close`、`tongue`、`tooth-t`、`tooth-b`、`eye close_r` 或 `eye close_l` 时，才把不超过 0.01 的默认不透明度提升至绑定峰值（无有效峰值时为 255）。隐藏腮红与特效保留原不透明度。显式指定 `psd2liveName` 的层不会被辅助层过滤。只有确认要展开隐藏层时才使用 `--all-visible`。
    - 首选 `export --target vtube-studio`，预期生成 `.moc3`、`.model3.json` 和 `.vtube.json`。未生成有效 `.moc3` 且退出码为 2 或出现命令用法提示时，自动回退到旧 CLI，可能需要手动配置面捕。已有 `.vtube.json` 的受支持通道强制开启 `ClampInput` 与 `ClampOutput`，保留反向映射。头部 X/Y/Z 分别限 ±30/20/25，身体各轴 ±10，视线 ±0.85，双眼开合和张嘴 0～1。
    - 默认省略可编辑的 `.cmo3`。需要时在上面的 Python 命令末尾追加 `--include-cmo3`，新版 VTS 编译成功后会额外调用 `export --target cmo3`。若已有模型，则保留旧目录。核对 `vts_export_report.json` 中的 `vtsDir`、`compiledMoc3`、`hasEditableCmo3`、`generatedFiles` 和 `warnings`。
-5. 执行 11 项严格审计并启用稳定性防呆门禁，直到拿到 **100/100** 且 `stabilityDiagnostics.warningCount == 0`：
+5. 执行 11 项严格审计并启用稳定性与像素保真防呆门禁，直到拿到 **100/100** 且 `stabilityDiagnostics.warningCount == 0`、`fidelityDiagnostics.warningCount == 0`：
    ```bash
-   python "<MorphoGemRoot>/scripts/live2d/audit_rig.py" --character-dir "<charDir>" --strict --strict-stability --json
+   python "<MorphoGemRoot>/scripts/live2d/audit_rig.py" --character-dir "<charDir>" --strict --strict-stability --strict-fidelity --json
    ```
-   `--strict-stability` 在 4 类防呆告警（隐式弧度 `rotation`、头发进 `head_morph.overlayLayers`、光流网格雅可比倒置、躯干下手臂子骨骼未同步透视）任一命中时返回非零退出码。若任一项未通过，按返回 JSON 中该项的 `detail` 与 `references/live2d-16-terms.md` 修复并重新打包/审计。
+   `--strict-stability` 在 4 类防呆告警（隐式弧度 `rotation`、头发进 `head_morph.overlayLayers`、光流网格雅可比倒置、躯干下手臂子骨骼未同步透视）任一命中时返回非零退出码；`--strict-fidelity` 在遮挡底层前景印痕相关性 `> 0.72` 或无遮挡可见区笔触糊化（`lapRmsRatio < 0.72 && MAE > 1.5`）/ 暗像素膨胀（`> 1.35x` 且净增 `>= 2%`）命中时返回非零退出码。若任一项未通过，按返回 JSON 中该项的 `detail` 与 `references/live2d-16-terms.md` 修复并重新打包/审计。
 
 ### Step 4 · 写回 `.mgem` 并执行 CDP 9 宫格动态验收（必过关）
 
@@ -180,7 +180,14 @@ description: MorphoGem 2.5D/Live2D 角色拆层、骨骼网格绑定、多视角
      --project "<path>" --out "<charDir>/export/qa"
    ```
    核验返回退出码 `0`、`qa_report.json` 中 `runtimeExceptions` 与 `consoleErrors` 均为 `[]`，并读图复核 `qa_turn_9grid.png`（3×3 极限转头）、`qa_expressions_grid.png`（全快捷表情）、`qa_stress_grid.png`（6 姿态互动压测板：对角转头近景 / 极限眼动 / 转身抬臂双袖入镜）、`qa_exploded_cel.png`（3D 亚克力拆层）与 `qa_live_mesh.png`（轮廓裁剪网格）无穿帮/撕裂/重影。
-4. 验收通过后立即完成会话并释放节点锁：
+4. **零历史盲审协议（Zero-History Blind Visual Review · 交付前必检）**：
+   - 在向用户交付新皮套或重大打光/转头改动前，必须新开一个**零历史、零上下文的全新只读子代理**（不传入对话历史、diff、修改记录、数值分数或“重点看哪里”的暗示，彻底消除自我夸奖与确认偏差）。
+   - 仅提供 **2 张无文字标注的干净对比图**（去除 UI 边框、文字标题与前后标签）：
+     1. `1:1` 原立绘 vs 中性自然光渲染半身并排对比图（核验肤色、画风、笔触与结构保真）；
+     2. `>= 3x` 眼部与嘴部放大特写图（半身图易漏检瞳孔/高光粘连、睫毛白边与嘴角破洞）。
+   - **硬性评审准则**：肤色偏移与笔触糊化绝不允许以“环境打光”为由豁免；同时禁止无中生有硬挑毛病——画面自然忠实原画即直接判通过。
+   - **固定输出格式与防打地鼠上限**：要求盲审代理仅输出 `IMPRESSION`（1 句总评）、`DEFECTS`（0–3 条肉眼立即可见硬伤，或 `none`）与 `VERDICT: SHIP | MINOR | REJECT`。自动返工复审上限 **1–2 轮**，超限即停手向用户汇报，严禁死磕 1–3 px 细微差异。
+5. 验收通过后立即完成会话并释放节点锁：
    ```bash
    node "<MorphoGemRoot>/scripts/mgem-session.mjs" complete <origin> <requestId>
    ```
@@ -210,3 +217,6 @@ description: MorphoGem 2.5D/Live2D 角色拆层、骨骼网格绑定、多视角
 4. **手臂/袖子透视同步**：挂在 `torso` 下的手臂/袖子/外套骨骼设置 `inheritPerspective: true`（或显式共享与躯干一致的 `region` + 自身 `perspectiveX`/`perspectiveY` 绑定 + 图层 `depth` 差 `<= 0.08`，推荐 `<= 0.04`）；枢轴放在领口转折点，袖子沿袖口斜向深处做淡出，避免抬臂时肩膀断层或袖口穿帮。
 5. **小角度旋转显式声明单位**：所有小角度 `rotation` 绑定（`|outputRange| <= 1.6`）一律写 `unit: "deg"`，绕开引擎 `magnitude <= 1.6 ? v : v * DEG` 的弧度/角度隐式阈值陷阱（例如 `outputRange: [0, 1.2]` 不写 `unit` 会被当成 1.2 弧度）。
 6. **原生 4K 未遮挡区直拼 + 头光流收敛**：未遮挡区优先直拼原生 RGBA（避免二次重采样糊边）；多视角锚点避开耳朵/下颌轮廓等高噪声区；`landmarks` + SciPy 可用时优先 `--tps-only` 跳过 DIS 残差撕裂；最终必须核验 `qa_stress_grid.png`（6 姿态互动压测板）与 `qa_report.json` 的 `meshInversions` 无异常。
+7. **遮挡底层隔离补画 + 可见区 EDT 锁回原画（防鬼影/防脏脸/防透缝）**：
+   - 生成 `hair_back` / 无头躯干等遮挡底层若 `audit_rig.py --strict-fidelity` 报 `foregroundImprint`（相关性 `> 0.72`），必须**切断原立绘参考**，仅传挖空引导图 + 文本结构说明隔离补绘。
+   - `face_base` / `neck` / `torso` 等大面积外露层在 `cut_plan.json` 中开启 `restoreFromOrig`（`occluders` 仅列静息可见上层，严禁放入 `eye_*_closed`、`mouth_open` 等非静息层）将可见区像素 100% 锁回母图原画，并按需叠加 `underlap`（如颈顶内延 40–56 px 至 `face_base` 下、衣缝内延 8 px）消除转头/呼吸细缝。

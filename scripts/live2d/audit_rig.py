@@ -748,6 +748,327 @@ def build_stability_diagnostics(char_dir: Path, rig: dict) -> dict:
     }
 
 
+BACK_HAIR_RE = re.compile(r"(?:^|_)(?:hair_?back|back_?hair)(?:$|_)", re.IGNORECASE)
+FRONT_HAIR_RE = re.compile(r"(?:^|_)(?:hair_?front|front_?hair|bangs|hair_?side)(?:$|_)", re.IGNORECASE)
+FACE_BASE_RE = re.compile(r"^(?:face|face_base|head_base)$", re.IGNORECASE)
+
+
+def _layer_rect_int(ldef: dict, arr: np.ndarray, cw: int, ch: int) -> tuple[int, int, int, int, int, int] | None:
+    """Return `(x0, y0, sx0, sy0, sx1, sy1)` clipped to canvas `(cw, ch)`, or None if disjoint."""
+    b = ldef.get("bbox")
+    if not isinstance(b, dict):
+        return None
+    x0 = int(round(_num(b.get("x"), 0.0)))
+    y0 = int(round(_num(b.get("y"), 0.0)))
+    lh, lw = arr.shape[:2]
+    sx0, sy0 = max(0, x0), max(0, y0)
+    sx1, sy1 = min(cw, x0 + lw), min(ch, y0 + lh)
+    if sx1 <= sx0 or sy1 <= sy0:
+        return None
+    return x0, y0, sx0, sy0, sx1, sy1
+
+
+def _luma_f32(rgb: np.ndarray) -> np.ndarray:
+    f = rgb.astype(np.float32)
+    return 0.299 * f[:, :, 0] + 0.587 * f[:, :, 1] + 0.114 * f[:, :, 2]
+
+
+def build_fidelity_diagnostics(
+    rig: dict,
+    images: dict[str, np.ndarray],
+    params: dict[str, dict],
+    *,
+    base_rgb: np.ndarray | None = None,
+    base_alpha: np.ndarray | None = None,
+    imprint_max_corr: float = 0.72,
+    min_tex_ratio: float = 0.72,
+    min_tex_mae: float = 1.5,
+    max_dark_inflation: float = 1.35,
+) -> dict:
+    """Pixel-fidelity diagnostics (does NOT alter the 11-check Cubism audit score).
+
+    1. `imprintCorrelation`: Detects foreground texture/shadow ghosting imprinted onto
+       occluded backing layers (e.g. `hair_back` copying `hair_front` bangs). Flags when
+       high-pass Pearson correlation in the opaque overlap interior exceeds `imprint_max_corr` (0.72).
+    2. `visibleTextureFidelity`: When `base_rgb` (`base_neutral.*`) is present, checks every
+       resting opaque normal-blend layer's unoccluded interior for AI brushwork over-smoothing
+       (`lapRmsRatio < 0.72 && MAE > 1.5` where `origLapRms >= 2.0`) and muddy dark-pixel
+       inflation (`darkInflation > 1.35 && netIncrease >= 2%`).
+    """
+    cw = int(_num((rig.get("canvas") or {}).get("width"), 0))
+    ch = int(_num((rig.get("canvas") or {}).get("height"), 0))
+    layers = [l for l in _dict_list(rig.get("layers")) if isinstance(l.get("id"), str) and l["id"] in images]
+    layers.sort(key=lambda l: _num(l.get("zIndex"), 0.0))
+    by_id = {l["id"]: l for l in layers}
+
+    resting: list[tuple[dict, float]] = []
+    for l in layers:
+        if not l.get("defaultVisible", True) or l.get("stanceGroup") == "guard":
+            continue
+        eff_op = float(_num(l.get("defaultOpacity"), 1.0)) * default_opacity_factor(l, params)
+        if eff_op > 0.05:
+            resting.append((l, eff_op))
+
+    warnings: list[dict] = []
+
+    # ---- 1. Foreground imprint correlation on overlapping backing/foreground pairs ----
+    pair_keys: list[tuple[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+
+    def _add_pair(back_id: str, front_id: str) -> None:
+        if back_id == front_id or (back_id, front_id) in seen_pairs:
+            return
+        bl, fl = by_id.get(back_id), by_id.get(front_id)
+        if bl is None or fl is None:
+            return
+        if _num(bl.get("zIndex"), 0.0) >= _num(fl.get("zIndex"), 0.0):
+            return
+        seen_pairs.add((back_id, front_id))
+        pair_keys.append((back_id, front_id))
+
+    for spec in _dict_list(rig.get("imprintChecks")):
+        bid, fid = spec.get("back"), spec.get("front")
+        if isinstance(bid, str) and isinstance(fid, str):
+            _add_pair(bid, fid)
+
+    resting_ids = [l["id"] for l, _ in resting]
+    for bid in resting_ids:
+        if BACK_HAIR_RE.search(bid):
+            for fid in resting_ids:
+                if FRONT_HAIR_RE.search(fid):
+                    _add_pair(bid, fid)
+        elif FACE_BASE_RE.search(bid):
+            for fid in resting_ids:
+                if FRONT_HAIR_RE.search(fid) and "side" not in fid.lower():
+                    _add_pair(bid, fid)
+
+    imprint_pairs: list[dict] = []
+    max_imprint_corr = 0.0
+    imprint_flagged: list[str] = []
+
+    for bid, fid in pair_keys:
+        bl, fl = by_id[bid], by_id[fid]
+        barr, farr = images[bid], images[fid]
+        brect = _layer_rect_int(bl, barr, cw, ch)
+        frect = _layer_rect_int(fl, farr, cw, ch)
+        if brect is None or frect is None:
+            continue
+        bx0, by0, bsx0, bsy0, bsx1, bsy1 = brect
+        fx0, fy0, fsx0, fsy0, fsx1, fsy1 = frect
+        ix0, iy0 = max(bsx0, fsx0), max(bsy0, fsy0)
+        ix1, iy1 = min(bsx1, fsx1), min(bsy1, fsy1)
+        if (ix1 - ix0) * (iy1 - iy0) < 256:
+            continue
+        bsub = barr[iy0 - by0 : iy1 - by0, ix0 - bx0 : ix1 - bx0]
+        fsub = farr[iy0 - fy0 : iy1 - fy0, ix0 - fx0 : ix1 - fx0]
+        ov = (bsub[:, :, 3] >= 204) & (fsub[:, :, 3] >= 204)
+        if cv2 is not None and bool(ov.any()):
+            ov = cv2.erode(ov.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        ov_px = int(ov.sum())
+        if ov_px < 256:
+            continue
+
+        yb = _luma_f32(bsub[:, :, :3])
+        yf = _luma_f32(fsub[:, :, :3])
+        if cv2 is not None:
+            hpb = yb - cv2.GaussianBlur(yb, (0, 0), 6.0)
+            hpf = yf - cv2.GaussianBlur(yf, (0, 0), 6.0)
+        else:
+            hpb = yb - float(yb[ov].mean())
+            hpf = yf - float(yf[ov].mean())
+
+        vb = hpb[ov] - float(hpb[ov].mean())
+        vf = hpf[ov] - float(hpf[ov].mean())
+        sb = float(np.sqrt(np.mean(vb * vb)))
+        sf = float(np.sqrt(np.mean(vf * vf)))
+        if sb < 2.0 or sf < 2.0:
+            corr = 0.0
+        else:
+            corr = float(np.mean(vb * vf) / (sb * sf))
+            corr = max(-1.0, min(1.0, corr))
+
+        passed = corr <= float(imprint_max_corr)
+        max_imprint_corr = max(max_imprint_corr, corr)
+        rec = {
+            "back": bid,
+            "front": fid,
+            "overlapPixels": ov_px,
+            "correlation": round(corr, 4),
+            "passed": passed,
+        }
+        imprint_pairs.append(rec)
+        if not passed:
+            pair_label = f"{bid}<-{fid}"
+            imprint_flagged.append(pair_label)
+            warnings.append({
+                "rule": "foregroundImprint",
+                "severity": "warning",
+                "subject": pair_label,
+                "detail": (
+                    f"Backing layer '{bid}' shows foreground imprint correlation {corr:.3f} > "
+                    f"{imprint_max_corr:.2f} with '{fid}' over {ov_px} px; regenerate backing layer "
+                    "in isolation (omit full portrait from reference inputs)."
+                ),
+            })
+
+    # ---- 2. Unoccluded interior brushwork fidelity & dark-pixel inflation ----
+    vis_checked = False
+    vis_layers_out: list[dict] = []
+    vis_flagged: list[str] = []
+    min_vis_tex_ratio: float | None = None
+    worst_vis_tex_mae = 0.0
+    max_dark_infl = 1.0
+
+    if base_rgb is not None and cv2 is not None and base_rgb.shape[:2] == (ch, cw) and resting:
+        vis_checked = True
+        clip_targets = {str(l["clipTo"]) for l, _ in resting if isinstance(l.get("clipTo"), str) and l.get("clipTo")}
+        clip_alpha_canvas: dict[str, np.ndarray] = {}
+        for l, _ in resting:
+            if l["id"] not in clip_targets:
+                continue
+            arr = images[l["id"]]
+            rect = _layer_rect_int(l, arr, cw, ch)
+            if rect is None:
+                continue
+            x0, y0, sx0, sy0, sx1, sy1 = rect
+            ca = np.zeros((ch, cw), dtype=np.float32)
+            ca[sy0:sy1, sx0:sx1] = arr[sy0 - y0 : sy1 - y0, sx0 - x0 : sx1 - x0, 3].astype(np.float32) / 255.0
+            clip_alpha_canvas[l["id"]] = ca
+
+        k_erode5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        for idx, (l, eff_op) in enumerate(resting):
+            if eff_op < 0.95 or str(l.get("blendMode") or "normal") != "normal":
+                continue
+            arr = images[l["id"]]
+            rect = _layer_rect_int(l, arr, cw, ch)
+            if rect is None:
+                continue
+            x0, y0, sx0, sy0, sx1, sy1 = rect
+            sh, sw = sy1 - sy0, sx1 - sx0
+            if sh * sw < 256:
+                continue
+
+            sub = arr[sy0 - y0 : sy1 - y0, sx0 - x0 : sx1 - x0]
+            lay_a = sub[:, :, 3].astype(np.float32) / 255.0
+            lay_fg = lay_a >= 0.92
+            if not bool(lay_fg.any()):
+                continue
+            lay_fg_in = cv2.erode(lay_fg.astype(np.uint8), k_erode5) > 0
+
+            above_a = np.zeros((sh, sw), dtype=np.float32)
+            for up_l, up_op in resting[idx + 1 :]:
+                up_arr = images[up_l["id"]]
+                up_rect = _layer_rect_int(up_l, up_arr, cw, ch)
+                if up_rect is None:
+                    continue
+                ux0, uy0, usx0, usy0, usx1, usy1 = up_rect
+                ix0, iy0 = max(sx0, usx0), max(sy0, usy0)
+                ix1, iy1 = min(sx1, usx1), min(sy1, usy1)
+                if ix1 <= ix0 or iy1 <= iy0:
+                    continue
+                ua = up_arr[iy0 - uy0 : iy1 - uy0, ix0 - ux0 : ix1 - ux0, 3].astype(np.float32) / 255.0
+                ua = ua * float(up_op)
+                cid = up_l.get("clipTo")
+                if isinstance(cid, str) and cid in clip_alpha_canvas:
+                    ua = ua * clip_alpha_canvas[cid][iy0:iy1, ix0:ix1]
+                cur = above_a[iy0 - sy0 : iy1 - sy0, ix0 - sx0 : ix1 - sx0]
+                above_a[iy0 - sy0 : iy1 - sy0, ix0 - sx0 : ix1 - sx0] = cur + ua * (1.0 - cur)
+
+            vis = lay_fg_in & (above_a < 0.05)
+            if base_alpha is not None:
+                vis &= base_alpha[sy0:sy1, sx0:sx1] >= 240
+            vis_px = int(vis.sum())
+            if vis_px < 256:
+                continue
+
+            lay_rgb = sub[:, :, :3].astype(np.float32)
+            orig_sub = base_rgb[sy0:sy1, sx0:sx1]
+            mae = float(np.abs(lay_rgb - orig_sub).mean(axis=2)[vis].mean())
+            y_lay = _luma_f32(lay_rgb)
+            y_orig = _luma_f32(orig_sub)
+
+            lap_lay = cv2.Laplacian(y_lay, cv2.CV_32F, ksize=3)
+            lap_orig = cv2.Laplacian(y_orig, cv2.CV_32F, ksize=3)
+            orig_rms = float(np.sqrt(np.mean(lap_orig[vis] ** 2)))
+            lay_rms = float(np.sqrt(np.mean(lap_lay[vis] ** 2)))
+            tex_ratio: float | None = None
+            tex_blur_fail = False
+            if orig_rms >= 2.0:
+                tex_ratio = lay_rms / orig_rms
+                if min_vis_tex_ratio is None or tex_ratio < min_vis_tex_ratio:
+                    min_vis_tex_ratio = tex_ratio
+                tex_blur_fail = bool(tex_ratio < float(min_tex_ratio) and mae > float(min_tex_mae))
+
+            p10, p90 = np.percentile(y_orig[vis], [10.0, 90.0])
+            dark_thr = max(12.0, 0.25 * float(p90))
+            hyst = 0.12 * max(0.0, float(p90 - p10))
+            base_dark = float((y_orig[vis] <= dark_thr).mean())
+            lay_dark = float((y_lay[vis] <= dark_thr).mean())
+            new_dark = float(((y_lay[vis] <= dark_thr) & (y_orig[vis] > dark_thr + hyst)).mean())
+            dark_infl = lay_dark / max(base_dark, 0.01)
+            dark_fail = bool(
+                dark_infl > float(max_dark_inflation)
+                and (lay_dark - base_dark) >= 0.02
+                and new_dark >= 0.015
+            )
+
+            worst_vis_tex_mae = max(worst_vis_tex_mae, mae)
+            max_dark_infl = max(max_dark_infl, dark_infl)
+            passed = not (tex_blur_fail or dark_fail)
+            vis_layers_out.append({
+                "id": l["id"],
+                "unoccludedPixels": vis_px,
+                "mae": round(mae, 3),
+                "origLapRms": round(orig_rms, 3),
+                "lapRmsRatio": round(tex_ratio, 4) if tex_ratio is not None else None,
+                "darkInflation": round(dark_infl, 4),
+                "darkNetIncrease": round(lay_dark - base_dark, 4),
+                "passed": passed,
+            })
+            if not passed:
+                vis_flagged.append(l["id"])
+                reasons: list[str] = []
+                if tex_blur_fail and tex_ratio is not None:
+                    reasons.append(f"lapRmsRatio={tex_ratio:.3f} < {min_tex_ratio:.2f} (MAE={mae:.2f})")
+                if dark_fail:
+                    reasons.append(
+                        f"darkInflation={dark_infl:.2f}x > {max_dark_inflation:.2f}x "
+                        f"(+{(lay_dark - base_dark) * 100:.1f}% dark area)"
+                    )
+                warnings.append({
+                    "rule": "visibleTextureFidelity",
+                    "severity": "warning",
+                    "subject": f"layer:{l['id']}",
+                    "detail": (
+                        f"Unoccluded interior of '{l['id']}' diverged from base master ({'; '.join(reasons)}); "
+                        "enable restoreFromOrig in cut_plan.json to lock exposed pixels back to original art."
+                    ),
+                })
+
+    return {
+        "warningCount": len(warnings),
+        "warnings": warnings,
+        "imprintCorrelation": {
+            "ok": not imprint_flagged,
+            "checked": bool(imprint_pairs),
+            "threshold": float(imprint_max_corr),
+            "maxImprintCorr": round(max_imprint_corr, 4),
+            "flaggedPairs": imprint_flagged,
+            "pairs": imprint_pairs,
+        },
+        "visibleTextureFidelity": {
+            "ok": not vis_flagged,
+            "checked": vis_checked,
+            "checkedLayers": len(vis_layers_out),
+            "minVisTexRatio": round(min_vis_tex_ratio, 4) if min_vis_tex_ratio is not None else None,
+            "worstVisTexMae": round(worst_vis_tex_mae, 3),
+            "maxDarkInflation": round(max_dark_infl, 4),
+            "flaggedLayers": vis_flagged,
+            "layers": vis_layers_out,
+        },
+    }
+
+
 def audit(char_dir: Path, min_groups: int, allow_white: set[str]) -> dict:
     char_dir = Path(char_dir)
     rig_path = _safe_child(char_dir, "rig.json")
@@ -1079,6 +1400,8 @@ def audit(char_dir: Path, min_groups: int, allow_white: set[str]) -> dict:
 
     # ---- 8. Seamless composite ----
     base_rel = find_base_image(char_dir, old_manifest)
+    base_for_fidelity: np.ndarray | None = None
+    base_alpha_for_fidelity: np.ndarray | None = None
     if base_rel is None:
         checks.append(
             make_check(
@@ -1111,6 +1434,8 @@ def audit(char_dir: Path, min_groups: int, allow_white: set[str]) -> dict:
                     )
                 )
             else:
+                base_for_fidelity = base
+                base_alpha_for_fidelity = base_alpha
                 comp_rgb = np.full((ch, cw, 3), 255.0, dtype=np.float32)
                 comp_a = np.zeros((ch, cw), dtype=np.float32)
                 canvas_alpha: dict[str, np.ndarray] = {}
@@ -1399,6 +1724,13 @@ def audit(char_dir: Path, min_groups: int, allow_white: set[str]) -> dict:
     }
     capability_report = build_capability_report(char_dir, rig, images, params)
     stability_diagnostics = build_stability_diagnostics(char_dir, rig)
+    fidelity_diagnostics = build_fidelity_diagnostics(
+        rig,
+        images,
+        params,
+        base_rgb=base_for_fidelity,
+        base_alpha=base_alpha_for_fidelity,
+    )
     manifest = {
         "characterId": char_id,
         "name": rig.get("name", char_id),
@@ -1412,6 +1744,7 @@ def audit(char_dir: Path, min_groups: int, allow_white: set[str]) -> dict:
         "psdExport": psd_meta,
         "capabilityReport": capability_report,
         "stabilityDiagnostics": stability_diagnostics,
+        "fidelityDiagnostics": fidelity_diagnostics,
         "cubismAudit": audit_summary,
         "audit": audit_summary,
     }
@@ -1434,6 +1767,11 @@ def main() -> int:
         "--strict-stability",
         action="store_true",
         help="Exit 1 when stabilityDiagnostics reports warningCount > 0 or hasBlockingIssue",
+    )
+    ap.add_argument(
+        "--strict-fidelity",
+        action="store_true",
+        help="Exit 1 when fidelityDiagnostics reports foreground imprint or unoccluded brushwork/dark-inflation warnings",
     )
     ap.add_argument("--json", action="store_true", help="Print only manifest JSON to stdout (suppress stderr summary)")
     ap.add_argument("--json-only", action="store_true", help="Alias for --json")
@@ -1462,6 +1800,7 @@ def main() -> int:
     print(json.dumps(manifest, indent=2, ensure_ascii=False))
     a = manifest["cubismAudit"]
     sd = manifest.get("stabilityDiagnostics") or {}
+    fd = manifest.get("fidelityDiagnostics") or {}
     if not (args.json or args.json_only):
         print(f"\nCubism audit: {a['score']}/100 ({a['status']})", file=sys.stderr)
         for c in a["checks"]:
@@ -1474,10 +1813,15 @@ def main() -> int:
             )
             for w in sd.get("warnings", [])[:10]:
                 print(f"  [{w.get('severity', 'warning')}] {w.get('rule')}: {w.get('detail')}", file=sys.stderr)
+        if fd.get("warningCount", 0):
+            print(f"\nFidelity diagnostics: {fd.get('warningCount', 0)} warning(s)", file=sys.stderr)
+            for w in fd.get("warnings", [])[:10]:
+                print(f"  [{w.get('severity', 'warning')}] {w.get('rule')}: {w.get('detail')}", file=sys.stderr)
     stability_fail = bool(args.strict_stability) and (
         int(sd.get("warningCount", 0) or 0) > 0 or bool(sd.get("hasBlockingIssue"))
     )
-    return 1 if (args.strict and a["score"] < 100) or stability_fail else 0
+    fidelity_fail = bool(args.strict_fidelity) and int(fd.get("warningCount", 0) or 0) > 0
+    return 1 if (args.strict and a["score"] < 100) or stability_fail or fidelity_fail else 0
 
 
 if __name__ == "__main__":
