@@ -228,9 +228,11 @@ uniform sampler2D uSceneTex;
 uniform sampler2D uNormalTex;
 uniform sampler2D uSpecTex;
 uniform sampler2D uDepthTex;
+uniform sampler2D uHairFlowTex;
 uniform int uDebugMode;      // 0 = color lighting, 1 = normals, 2 = depth map
 uniform int uHasNormalTex;
 uniform int uHasDepthTex;
+uniform int uHasHairFlowTex;
 uniform vec4 uView;        // cx, cy, invHalfW, invHalfH
 uniform vec2 uCanvasSize;  // canonical canvas width, height
 uniform vec2 uTexelSize;   // 1/fbW, 1/fbH
@@ -342,6 +344,35 @@ void main() {
   // Keep dark ink lineart matte; add gliding specular highlight on hair crown & satin folds
   float surface = smoothstep(0.08, 0.32, baseLuma);
   vec3 glow = mix(vec3(1.0), uKeyColor, 0.60) * spec.r * pow(ndh, 18.0) * 0.46 * uKeyIntensity * surface;
+
+  // Dual anisotropic Kajiya-Kay hair sheen when hair_flow.png strand tangent map is present
+  if (uHasHairFlowTex == 1) {
+    vec3 flowSample = texture(uHairFlowTex, nUv, 0.5).rgb;
+    float hairMask = flowSample.b;
+    if (hairMask > 0.02) {
+      vec2 t2 = flowSample.rg * 2.0 - 1.0;
+      float t2Len = length(t2);
+      vec2 tFlow = t2Len > 0.05 ? vec2(t2.x, -t2.y) / t2Len : vec2(0.0, -1.0);
+      if (uFlipX > 0.5) {
+        tFlow.x = -tFlow.x;
+      }
+      vec3 t3 = vec3(tFlow, 0.0);
+      t3 = t3 - n * dot(t3, n);
+      float t3Len = length(t3);
+      vec3 T = t3Len > 0.05 ? (t3 / t3Len) : normalize(cross(n, vec3(1.0, 0.0, 0.0)));
+      vec3 T1 = normalize(T + n * 0.14);
+      vec3 T2 = normalize(T - n * 0.24);
+      float td1 = clamp(dot(T1, h), -1.0, 1.0);
+      float td2 = clamp(dot(T2, h), -1.0, 1.0);
+      float spec1 = pow(sqrt(max(0.0, 1.0 - td1 * td1)), 42.0);
+      float spec2 = pow(sqrt(max(0.0, 1.0 - td2 * td2)), 16.0);
+      float hairGloss = max(spec.r, 0.45);
+      vec3 primaryCol = mix(vec3(1.0), uKeyColor, 0.35);
+      vec3 secondaryCol = mix(base * 1.15 + vec3(0.12), uKeyColor, 0.45);
+      float anisoAtten = hairMask * hairGloss * surface * clamp(uKeyIntensity, 0.0, 1.5) * smoothstep(-0.15, 0.35, ndl);
+      glow += (primaryCol * spec1 * 0.48 + secondaryCol * spec2 * 0.26) * anisoAtten;
+    }
+  }
 
   // Dynamic 3D Fresnel + silhouette rim light (brightens turned cheek/hair edge!)
   vec2 reach = uTexelSize * 4.5;
@@ -478,6 +509,125 @@ function buildAllPointIndices(cols, rows) {
 const FRONT_HAIR_RE = /^(hair_front|hair_bangs|front_hair|hair_side_[lr]|side_hair_[lr]|bangs)/i;
 const EYE_LASH_RE = /^(eye_[lr]_(?:eye)?lash|eye_[lr]_upper_lid|eyelash|lash)/i;
 const BROW_RE = /^(brow_[lr]|eyebrow)/i;
+
+// Spherical eye parallax & decoupled catchlight lag classification patterns
+const EYE_HIGHLIGHT_RE = /^(?:eye_[lr]_(?:highlight|catchlight|sparkle|shine)|(?:highlight|catchlight|eye_highlight)_[lr]|eye_highlight)$/i;
+const EYE_IRIS_RE = /^(?:eye_[lr]_(?:iris|pupil|ball)|(?:iris|pupil|eyeball)_[lr])$/i;
+
+/**
+ * Classify a layer id into its spherical eye parallax role ('highlight' | 'iris' | null).
+ */
+export function classifyEyeParallaxRole(layerId) {
+  const id = String(layerId || '').trim();
+  if (!id) return null;
+  if (EYE_HIGHLIGHT_RE.test(id)) return 'highlight';
+  if (EYE_IRIS_RE.test(id)) return 'iris';
+  return null;
+}
+
+/**
+ * Advance damped eye-gaze catchlight lag state (exponential follower in live mode,
+ * deterministic slight trail in single-frame / headless QA mode).
+ */
+export function stepCatchlightLag(prevState, targetX, targetY, dtSec = 0, { tau = 0.085, deterministic = false } = {}) {
+  const tx = clamp(Number.isFinite(Number(targetX)) ? Number(targetX) : 0, -1, 1);
+  const ty = clamp(Number.isFinite(Number(targetY)) ? Number(targetY) : 0, -1, 1);
+  if (deterministic) {
+    return {
+      x: tx * 0.72,
+      y: ty * 0.72,
+      initialized: true,
+    };
+  }
+  if (!prevState || !prevState.initialized) {
+    return { x: tx, y: ty, initialized: true };
+  }
+  const dt = Number.isFinite(Number(dtSec)) ? clamp(Number(dtSec), 0, 0.25) : 0;
+  if (dt <= 0) {
+    return { x: prevState.x, y: prevState.y, initialized: true };
+  }
+  const safeTau = Math.max(0.01, Number.isFinite(Number(tau)) ? Number(tau) : 0.085);
+  const alpha = 1 - Math.exp(-dt / safeTau);
+  return {
+    x: prevState.x + (tx - prevState.x) * alpha,
+    y: prevState.y + (ty - prevState.y) * alpha,
+    initialized: true,
+  };
+}
+
+/**
+ * Compute bounded spherical eyeball parallax + catchlight lag affine adjustment in canvas pixels.
+ * Positive scaleX/scaleY guarantees zero triangle winding inversions.
+ */
+export function computeEyeParallaxOffsets(
+  role,
+  {
+    angleX = 0,
+    angleY = 0,
+    eyeX = 0,
+    eyeY = 0,
+    lagX = eyeX,
+    lagY = eyeY,
+    spanX = 64,
+    spanY = 64,
+    enabled = true,
+  } = {}
+) {
+  if (!enabled || (role !== 'highlight' && role !== 'iris')) {
+    return { dx: 0, dy: 0, scaleX: 1, scaleY: 1 };
+  }
+  const ax = clamp((Number(angleX) || 0) / 30, -1.25, 1.25);
+  const ay = clamp((Number(angleY) || 0) / 25, -1.25, 1.25);
+  const ex = clamp(Number(eyeX) || 0, -1, 1);
+  const ey = clamp(Number(eyeY) || 0, -1, 1);
+  const lx = clamp(Number.isFinite(Number(lagX)) ? Number(lagX) : ex, -1, 1);
+  const ly = clamp(Number.isFinite(Number(lagY)) ? Number(lagY) : ey, -1, 1);
+  const sx = clamp(Number(spanX) || 64, 8, 512);
+  const sy = clamp(Number(spanY) || 64, 8, 512);
+
+  if (role === 'highlight') {
+    // Anterior corneal dome: catchlight trails gaze slightly and shifts slightly forward on head turn
+    const lagDx = (lx - ex) * sx * 0.085;
+    const lagDy = -(ly - ey) * sy * 0.07;
+    const headDx = ax * sx * 0.065;
+    const headDy = -ay * sy * 0.05;
+    return {
+      dx: clamp(lagDx + headDx, -sx * 0.16, sx * 0.16),
+      dy: clamp(lagDy + headDy, -sy * 0.14, sy * 0.14),
+      scaleX: clamp(1 - Math.abs(ex) * 0.04, 0.9, 1),
+      scaleY: clamp(1 - Math.abs(ey) * 0.03, 0.92, 1),
+    };
+  }
+
+  // Recessed spherical iris: slight inverse depth parallax + subtle spherical foreshortening
+  return {
+    dx: clamp(-ax * sx * 0.028, -sx * 0.06, sx * 0.06),
+    dy: clamp(ay * sy * 0.022, -sy * 0.05, sy * 0.05),
+    scaleX: clamp(1 - 0.065 * ex * ex - 0.03 * Math.abs(ax), 0.86, 1),
+    scaleY: clamp(1 - 0.055 * ey * ey - 0.025 * Math.abs(ay), 0.88, 1),
+  };
+}
+
+function applyEyeParallaxToPositions(positions, offset) {
+  if (!positions || positions.length < 2 || !offset) return;
+  const { dx, dy, scaleX, scaleY } = offset;
+  if (Math.abs(dx) < 1e-5 && Math.abs(dy) < 1e-5 && Math.abs(scaleX - 1) < 1e-5 && Math.abs(scaleY - 1) < 1e-5) {
+    return;
+  }
+  const nVerts = positions.length >> 1;
+  let sumX = 0;
+  let sumY = 0;
+  for (let i = 0; i < positions.length; i += 2) {
+    sumX += positions[i];
+    sumY += positions[i + 1];
+  }
+  const cx = sumX / nVerts;
+  const cy = sumY / nVerts;
+  for (let i = 0; i < positions.length; i += 2) {
+    positions[i] = cx + (positions[i] - cx) * scaleX + dx;
+    positions[i + 1] = cy + (positions[i + 1] - cy) * scaleY + dy;
+  }
+}
 
 /**
  * Build a compact CPU alpha-only cache for one layer image (gracefully returns null if unavailable).
@@ -783,9 +933,11 @@ export class WebGL2Live2DRenderer {
       uNormalTex: gl.getUniformLocation(this.lightProg, 'uNormalTex'),
       uSpecTex: gl.getUniformLocation(this.lightProg, 'uSpecTex'),
       uDepthTex: gl.getUniformLocation(this.lightProg, 'uDepthTex'),
+      uHairFlowTex: gl.getUniformLocation(this.lightProg, 'uHairFlowTex'),
       uDebugMode: gl.getUniformLocation(this.lightProg, 'uDebugMode'),
       uHasNormalTex: gl.getUniformLocation(this.lightProg, 'uHasNormalTex'),
       uHasDepthTex: gl.getUniformLocation(this.lightProg, 'uHasDepthTex'),
+      uHasHairFlowTex: gl.getUniformLocation(this.lightProg, 'uHasHairFlowTex'),
       uView: gl.getUniformLocation(this.lightProg, 'uView'),
       uCanvasSize: gl.getUniformLocation(this.lightProg, 'uCanvasSize'),
       uTexelSize: gl.getUniformLocation(this.lightProg, 'uTexelSize'),
@@ -807,6 +959,7 @@ export class WebGL2Live2DRenderer {
     this.whiteTex = createSolidTexture(gl, 255, 255, 255, 255);
     this.flatNormalTex = createSolidTexture(gl, 128, 128, 255, 255);
     this.defaultSpecTex = createSolidTexture(gl, 80, 0, 140, 255);
+    this.neutralHairFlowTex = createSolidTexture(gl, 128, 128, 0, 255);
 
     // Fullscreen NDC quad for post-process lighting & shadow overlays
     this.fsQuadVao = gl.createVertexArray();
@@ -877,9 +1030,14 @@ export class WebGL2Live2DRenderer {
     // Toggleable see-through front-hair translucent overlay pass
     this.seeThroughEnabled = true;
 
+    // Spherical eye parallax + damped catchlight lag (active even with 2.5D lighting off)
+    this.eyeParallaxEnabled = true;
+    this._eyeLag = { x: 0, y: 0, initialized: false };
+
     // Diagnostic channel ('color' | 'normals' | 'depth')
     this.debugChannel = 'color';
     this.depthTex = null;
+    this.hairFlowTex = null;
 
     // Last-frame view info & per-layer alpha for pixel-level picking / diagnostics
     this.lastView = null;
@@ -1043,6 +1201,11 @@ export class WebGL2Live2DRenderer {
       gl.deleteTexture(this.depthTex);
       this.depthTex = null;
     }
+    if (this.hairFlowTex) {
+      gl.deleteTexture(this.hairFlowTex);
+      this.hairFlowTex = null;
+    }
+    this._eyeLag = { x: 0, y: 0, initialized: false };
     this.rig = null;
     this.lastView = null;
     this.defaults = {};
@@ -1065,7 +1228,7 @@ export class WebGL2Live2DRenderer {
     this.soloLayerId = null;
     this.tempLayerOpacities.clear();
     const gl = this.gl;
-    const { rig, layerImages, headMorph, headMorphImages, normalMapImage, specularMaskImage, depthMapImage } = bundle;
+    const { rig, layerImages, headMorph, headMorphImages, normalMapImage, specularMaskImage, depthMapImage, hairFlowMapImage } = bundle;
     this.rig = rig;
     this.defaults = defaultValues(rig);
     this.regions = boneRegions(rig.layers || [], rig.bones || []);
@@ -1093,6 +1256,7 @@ export class WebGL2Live2DRenderer {
         mesh,
         tex,
         sheetIndex: classifyExplodedSheet(layer),
+        eyeParallaxRole: classifyEyeParallaxRole(layer.id),
         visible: layer.defaultVisible !== false,
         lastAlpha: 1,
         drawn: false,
@@ -1136,9 +1300,12 @@ export class WebGL2Live2DRenderer {
     }
     this.lighting.enabled = Boolean(this.normalTex) && this.lighting.enabled;
 
-    // Optional pre-rendered depth map
+    // Optional pre-rendered depth map & hair strand flow map
     if (depthMapImage) {
       this.depthTex = createTextureFromImage(gl, depthMapImage, { mipmap: true, premultiply: false });
+    }
+    if (hairFlowMapImage) {
+      this.hairFlowTex = createTextureFromImage(gl, hairFlowMapImage, { mipmap: true, premultiply: false });
     }
 
     this.resetCamera();
@@ -1195,6 +1362,26 @@ export class WebGL2Live2DRenderer {
 
   hasDepthMap() {
     return Boolean(this.depthTex);
+  }
+
+  hasHairFlowMap() {
+    return Boolean(this.hairFlowTex);
+  }
+
+  setEyeParallaxEnabled(enabled) {
+    this.eyeParallaxEnabled = Boolean(enabled);
+  }
+
+  getEyeParallaxEnabled() {
+    return this.eyeParallaxEnabled;
+  }
+
+  resetEyeLag(x = 0, y = 0) {
+    this._eyeLag = {
+      x: clamp(Number(x) || 0, -1, 1),
+      y: clamp(Number(y) || 0, -1, 1),
+      initialized: true,
+    };
   }
 
   /**
@@ -1355,6 +1542,8 @@ export class WebGL2Live2DRenderer {
 
   _unbindTextures() {
     const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE4);
+    gl.bindTexture(gl.TEXTURE_2D, null);
     gl.activeTexture(gl.TEXTURE3);
     gl.bindTexture(gl.TEXTURE_2D, null);
     gl.activeTexture(gl.TEXTURE2);
@@ -1589,6 +1778,8 @@ export class WebGL2Live2DRenderer {
       forceTransparentBg = false,
       forceStageMode = false,
       paddingScale = 1.18,
+      dt = 0,
+      deterministic = false,
     } = options;
 
     this._lastValues = paramValues;
@@ -1638,9 +1829,12 @@ export class WebGL2Live2DRenderer {
     const bones = evaluateBones(this.rig.bones || [], paramValues, this.defaults);
     this._lastBones = bones;
 
-    // 2. Evaluate optional multi-view head morph
+    // 2. Evaluate optional multi-view head morph & spherical eye catchlight lag state
     const angleX = Number(paramValues.ParamAngleX ?? 0);
     const angleY = Number(paramValues.ParamAngleY ?? 0);
+    const eyeBallX = Number(paramValues.ParamEyeBallX ?? this.defaults.ParamEyeBallX ?? 0);
+    const eyeBallY = Number(paramValues.ParamEyeBallY ?? this.defaults.ParamEyeBallY ?? 0);
+    this._eyeLag = stepCatchlightLag(this._eyeLag, eyeBallX, eyeBallY, dt, { deterministic });
     let morphRes = { visible: false, needsComposite: false, passes: [], alpha: 0 };
     // A baked quad cannot represent an isolated layer, edited baked opacity or per-layer depth.
     const needsLayers = this.soloLayerId || (this.debugChannel === 'depth' && !this.depthTex) ||
@@ -1730,6 +1924,23 @@ export class WebGL2Live2DRenderer {
         entry.rest,
         entry.positions
       );
+
+      if (this.eyeParallaxEnabled && entry.eyeParallaxRole && !isExploded) {
+        const clipLayer = layer.clipTo ? this.layerById.get(layer.clipTo)?.layer : null;
+        const refBbox = clipLayer?.bbox || layer.bbox || { width: 64, height: 64 };
+        const eyeOff = computeEyeParallaxOffsets(entry.eyeParallaxRole, {
+          angleX,
+          angleY,
+          eyeX: eyeBallX,
+          eyeY: eyeBallY,
+          lagX: this._eyeLag.x,
+          lagY: this._eyeLag.y,
+          spanX: Math.max(refBbox.width || 64, layer.bbox?.width || 32),
+          spanY: Math.max(refBbox.height || 64, layer.bbox?.height || 32),
+          enabled: this.eyeParallaxEnabled,
+        });
+        applyEyeParallaxToPositions(entry.positions, eyeOff);
+      }
 
       if (!isExploded) {
         gl.bindBuffer(gl.ARRAY_BUFFER, entry.mesh.posBuf);
@@ -1966,9 +2177,11 @@ export class WebGL2Live2DRenderer {
       gl.uniform1i(this.uLight.uNormalTex, 1);
       gl.uniform1i(this.uLight.uSpecTex, 2);
       gl.uniform1i(this.uLight.uDepthTex, 3);
+      gl.uniform1i(this.uLight.uHairFlowTex, 4);
       gl.uniform1i(this.uLight.uDebugMode, debugChannel === 'normals' ? 1 : (debugChannel === 'depth' ? 2 : 0));
       gl.uniform1i(this.uLight.uHasNormalTex, this.normalTex ? 1 : 0);
       gl.uniform1i(this.uLight.uHasDepthTex, this.depthTex ? 1 : 0);
+      gl.uniform1i(this.uLight.uHasHairFlowTex, this.hairFlowTex ? 1 : 0);
       gl.uniform4fv(this.uLight.uView, viewVec);
       gl.uniform2f(this.uLight.uCanvasSize, cw, ch);
       gl.uniform2f(this.uLight.uTexelSize, 1 / fbWidth, 1 / fbHeight);
@@ -2030,6 +2243,8 @@ export class WebGL2Live2DRenderer {
       gl.bindTexture(gl.TEXTURE_2D, this.specTex || this.defaultSpecTex);
       gl.activeTexture(gl.TEXTURE3);
       gl.bindTexture(gl.TEXTURE_2D, this.depthTex || this.whiteTex);
+      gl.activeTexture(gl.TEXTURE4);
+      gl.bindTexture(gl.TEXTURE_2D, this.hairFlowTex || this.neutralHairFlowTex);
 
       gl.bindVertexArray(this.fsQuadVao);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -2446,7 +2661,7 @@ export class WebGL2Live2DRenderer {
 
   _renderExportFrame(pose, options) {
     const { soloLayerId, tempLayerOpacities, debugChannel, lastView, _lastValues, _lastBones,
-      layerEntries, layerById } = this;
+      _eyeLag, layerEntries, layerById } = this;
     try {
       this.soloLayerId = null;
       this.tempLayerOpacities = new Map();
@@ -2457,10 +2672,10 @@ export class WebGL2Live2DRenderer {
         return { ...entry, positions: entry.exportPositions };
       });
       this.layerById = new Map(this.layerEntries.map(e => [e.layer.id, e]));
-      this.render(pose, options);
+      this.render(pose, { deterministic: true, ...options });
     } finally {
       Object.assign(this, { soloLayerId, tempLayerOpacities, debugChannel, lastView, _lastValues, _lastBones,
-        layerEntries, layerById });
+        _eyeLag, layerEntries, layerById });
     }
   }
 
@@ -2668,6 +2883,7 @@ export class WebGL2Live2DRenderer {
     gl.deleteTexture(this.whiteTex);
     gl.deleteTexture(this.flatNormalTex);
     gl.deleteTexture(this.defaultSpecTex);
+    gl.deleteTexture(this.neutralHairFlowTex);
     gl.deleteProgram(this.layerProg);
     gl.deleteProgram(this.lineProg);
     gl.deleteProgram(this.glassProg);

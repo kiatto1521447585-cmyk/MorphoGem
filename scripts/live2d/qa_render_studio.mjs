@@ -346,9 +346,10 @@ function decodePngDataUrl(dataUrl) {
   return Buffer.from(str.slice(idx + 1), 'base64');
 }
 
-async function captureStageFrameDataUrl(cdp) {
+async function captureStageFrameDataUrl(cdp, {transparent = false} = {}) {
   // Primary path: grab the live WebGL2 canvas inside requestAnimationFrame right after renderNow()
   const fast = await cdp.evalJs(`(async () => {
+    const transparent = ${JSON.stringify(Boolean(transparent))};
     const api = window.__morphoLive2D || {};
     const canvas = (typeof api.getCanvas === 'function' ? api.getCanvas() : null)
       || document.querySelector('#vp2dCanvas')
@@ -362,7 +363,7 @@ async function captureStageFrameDataUrl(cdp) {
     await waitRaf();
 
     let dataUrl = null;
-    if (typeof api.capturePngDataUrl === 'function') {
+    if (!transparent && typeof api.capturePngDataUrl === 'function') {
       try { dataUrl = await api.capturePngDataUrl(); } catch {}
     }
     if (!dataUrl) {
@@ -374,6 +375,12 @@ async function captureStageFrameDataUrl(cdp) {
             tmp.width = canvas.width;
             tmp.height = canvas.height;
             const ctx = tmp.getContext('2d');
+            if (transparent) {
+              ctx.clearRect(0, 0, tmp.width, tmp.height);
+              ctx.drawImage(canvas, 0, 0);
+              resolve(tmp.toDataURL('image/png'));
+              return;
+            }
             ctx.fillStyle = '#0f172a';
             ctx.fillRect(0, 0, tmp.width, tmp.height);
             ctx.drawImage(canvas, 0, 0);
@@ -438,6 +445,8 @@ async function applyLive2DPose(
     flipX = undefined,
     seeThrough = undefined,
     debugChannel = undefined,
+    bgMode = undefined,
+    soloLayerId = undefined,
   } = {}
 ) {
   await cdp.evalJs(`(async () => {
@@ -456,10 +465,15 @@ async function applyLive2DPose(
       ...(flipX !== undefined ? {flipX} : {}),
       ...(seeThrough !== undefined ? {seeThrough} : {}),
       ...(debugChannel !== undefined ? {debugChannel} : {}),
+      ...(bgMode !== undefined ? {bgMode} : {}),
     })};
+    const soloArg = ${JSON.stringify(soloLayerId === undefined ? '__UNSET__' : soloLayerId)};
 
     if (typeof api.setDeterministic === 'function') {
       api.setDeterministic(true);
+    }
+    if (soloArg !== '__UNSET__' && typeof api.setLayerPreviewOverrides === 'function') {
+      api.setLayerPreviewOverrides({ soloLayerId: soloArg });
     }
     if (typeof api.setPose === 'function') {
       await api.setPose(poseArg);
@@ -535,10 +549,16 @@ async function composeGridInBrowser(cdp, {title, cols, rows, cellW, cellH, tiles
       // Top label strip
       ctx.fillStyle = '#1e293b';
       ctx.fillRect(x + 1, y + 1, cellW - 2, labelH - 1);
-      ctx.fillStyle = '#38bdf8';
+      ctx.fillStyle = t.labelColor || '#38bdf8';
       ctx.font = '600 13px Consolas, "Segoe UI", monospace';
       ctx.textBaseline = 'middle';
       ctx.fillText(String(t.label || ''), x + 8, y + labelH / 2);
+
+      // Optional per-tile inspection backdrop (e.g. #9EABAD light gray & #1E2228 dark slate)
+      if (t.tileBg) {
+        ctx.fillStyle = String(t.tileBg);
+        ctx.fillRect(x + 1, y + labelH, cellW - 2, cellH - 1);
+      }
 
       // Fit tile image cleanly inside cell
       const im = await loadImg(t.dataUrl);
@@ -591,6 +611,114 @@ async function collectMeshInversions(cdp, poseLabel) {
     worstLayers: offenders,
     available: Boolean(raw?.available),
   };
+}
+
+export function selectSoloInspectionTargets(rigSummary) {
+  const cw = Math.max(1, Number(rigSummary?.canvas?.width) || 1024);
+  const ch = Math.max(1, Number(rigSummary?.canvas?.height) || 1024);
+  const layers = Array.isArray(rigSummary?.layers) ? rigSummary.layers : [];
+  const visible = layers.filter(
+    l =>
+      l &&
+      typeof l.id === 'string' &&
+      l.defaultVisible !== false &&
+      (l.defaultOpacity === undefined || Number(l.defaultOpacity) > 0.05) &&
+      l.bbox &&
+      Number(l.bbox.width) > 4 &&
+      Number(l.bbox.height) > 4
+  );
+  if (!visible.length) return [];
+
+  const frameBox = (box, minZoom, maxZoom) => {
+    const bw = Math.max(16, Number(box.width) || 64);
+    const bh = Math.max(16, Number(box.height) || 64);
+    const cx = Number(box.x) + bw * 0.5;
+    const cy = Number(box.y) + bh * 0.5;
+    const fitZoom = (Math.min(cw, ch) * 0.72) / Math.max(bw, bh);
+    const zoom = Math.min(maxZoom, Math.max(minZoom, fitZoom));
+    return {
+      zoom: Number(zoom.toFixed(3)),
+      panX: Number((cx - cw * 0.5).toFixed(2)),
+      // Compensate renderer's subtle -0.022*ch toolbar headroom offset so target centers cleanly
+      panY: Number((cy - ch * 0.5 + ch * 0.022).toFixed(2)),
+    };
+  };
+
+  const targets = [];
+  const pickFirst = re => visible.find(l => re.test(l.id));
+
+  const face = pickFirst(/^(?:face|face_base|head_base)$/i);
+  if (face) {
+    targets.push({
+      layerId: face.id,
+      label: `${face.id} (2x)`,
+      ...frameBox(face.bbox, 1.8, 2.6),
+    });
+    const jawBox = {
+      x: Number(face.bbox.x) + Number(face.bbox.width) * 0.08,
+      y: Number(face.bbox.y) + Number(face.bbox.height) * 0.62,
+      width: Number(face.bbox.width) * 0.84,
+      height: Number(face.bbox.height) * 0.42,
+    };
+    targets.push({
+      layerId: face.id,
+      label: `${face.id} jaw (3x)`,
+      ...frameBox(jawBox, 2.8, 4.2),
+    });
+  }
+
+  const backHair = pickFirst(/(?:^|_)(?:hair_?back|back_?hair)(?:$|_)/i);
+  if (backHair) {
+    targets.push({
+      layerId: backHair.id,
+      label: `${backHair.id} (2x)`,
+      ...frameBox(backHair.bbox, 1.5, 2.4),
+    });
+  }
+
+  const frontHair = pickFirst(/(?:^|_)(?:hair_?front|front_?hair|bangs)(?:$|_)/i);
+  if (frontHair) {
+    targets.push({
+      layerId: frontHair.id,
+      label: `${frontHair.id} (2x)`,
+      ...frameBox(frontHair.bbox, 1.8, 2.6),
+    });
+  }
+
+  const eye =
+    pickFirst(/^(?:eye_l_iris|iris_l|eye_r_iris|iris_r)$/i) ||
+    pickFirst(/^(?:eye_l_lash|eyelash_l|eye_r_lash|eyelash_r|eye_l_white|eye_white_l)$/i);
+  if (eye) {
+    targets.push({
+      layerId: eye.id,
+      label: `${eye.id} (3x)`,
+      ...frameBox(eye.bbox, 2.8, 4.2),
+    });
+  }
+
+  const mouth = pickFirst(/^(?:mouth_closed|mouth_open|mouth|mouth_base)$/i) || pickFirst(/^mouth/i);
+  if (mouth) {
+    targets.push({
+      layerId: mouth.id,
+      label: `${mouth.id} (3x)`,
+      ...frameBox(mouth.bbox, 2.8, 4.2),
+    });
+  }
+
+  if (targets.length < 2) {
+    const byArea = [...visible]
+      .sort((a, b) => b.bbox.width * b.bbox.height - a.bbox.width * a.bbox.height)
+      .slice(0, 4);
+    for (const l of byArea) {
+      if (targets.some(t => t.layerId === l.id)) continue;
+      targets.push({
+        layerId: l.id,
+        label: `${l.id} (2x)`,
+        ...frameBox(l.bbox, 1.6, 3.0),
+      });
+    }
+  }
+  return targets.slice(0, 6);
 }
 
 export function summarizeMeshInversions(perPose, failOnInversion) {
@@ -1237,6 +1365,75 @@ async function main() {
     const meshUrl = await captureStageFrameDataUrl(cdp);
     await fs.writeFile(meshPath, decodePngDataUrl(meshUrl));
 
+    // 8b. Capture Dual Light (#9EABAD) / Dark (#1E2228) 2x/3x Solo Layer Inspection Board -> qa_solo_inspection.png
+    const soloSummary = await cdp.evalJs(`(() => window.__morphoLive2D?.getRigSummary?.() || null)()`).catch(() => null);
+    const soloTargets = selectSoloInspectionTargets(soloSummary);
+    let soloInspectionPath = null;
+    if (soloTargets.length > 0) {
+      const soloTiles = [];
+      try {
+        for (const tgt of soloTargets) {
+          await applyLive2DPose(cdp, {
+            params: {},
+            viewMode: 'stage',
+            bgMode: 'transparent',
+            lighting: false,
+            castShadows: false,
+            seeThrough: false,
+            soloLayerId: tgt.layerId,
+            zoom: tgt.zoom,
+            panX: tgt.panX,
+            panY: tgt.panY,
+            expressionId: null,
+          });
+          const frameUrl = await captureStageFrameDataUrl(cdp, {transparent: true});
+          soloTiles.push(
+            {
+              label: `${tgt.label} · #9EABAD`,
+              labelColor: '#fde68a',
+              tileBg: '#9EABAD',
+              dataUrl: frameUrl,
+            },
+            {
+              label: `${tgt.label} · #1E2228`,
+              labelColor: '#93c5fd',
+              tileBg: '#1E2228',
+              dataUrl: frameUrl,
+            }
+          );
+        }
+      } finally {
+        await applyLive2DPose(cdp, {
+          params: {},
+          viewMode: 'stage',
+          bgMode: 'studio',
+          lighting: true,
+          castShadows: true,
+          seeThrough: true,
+          soloLayerId: null,
+          zoom: 1.0,
+          panX: 0,
+          panY: 0,
+          expressionId: null,
+        }).catch(() => {});
+      }
+
+      if (soloTiles.length > 0) {
+        const soloCols = soloTiles.length >= 4 ? 4 : 2;
+        const soloRows = Math.ceil(soloTiles.length / soloCols);
+        soloInspectionPath = path.join(outDir, 'qa_solo_inspection.png');
+        const soloBuf = await composeGridInBrowser(cdp, {
+          title: `MorphoGem 2.5D QA — Dual Backdrop Solo Edge Inspection (#9EABAD Light / #1E2228 Dark)`,
+          cols: soloCols,
+          rows: soloRows,
+          cellW: 320,
+          cellH: 340,
+          tiles: soloTiles,
+        });
+        await fs.writeFile(soloInspectionPath, soloBuf);
+      }
+    }
+
     // 9. Replay bad-frame regression cases (optional)
     let regressionCases = null;
     if (opts.regressionCases) {
@@ -1302,6 +1499,7 @@ async function main() {
         stressGrid: stressGridPath,
         explodedCel: explodedPath,
         liveMesh: meshPath,
+        ...(soloInspectionPath ? {soloInspection: soloInspectionPath} : {}),
       },
       expressionsCaptured: exprTiles.length,
       meshInversions,

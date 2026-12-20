@@ -257,12 +257,14 @@ def build_capability_report(
     lighting = rig.get("lighting") if isinstance(rig.get("lighting"), dict) else {}
     has_normal = _asset_available(char_dir, lighting.get("normalMap"))
     has_specular = _asset_available(char_dir, lighting.get("specularMask"))
+    has_hair_flow = _asset_available(char_dir, lighting.get("hairFlowMap"))
     depth_keys = ("depthMap", "depthMapBase", "depthMapGuard", "depthMapSoft")
     has_depth = any(_asset_available(char_dir, lighting.get(k)) for k in depth_keys)
     lighting_out = {
         "hasNormalMap": bool(has_normal),
         "hasSpecularMask": bool(has_specular),
         "hasDepthMap": bool(has_depth),
+        "hasHairFlowMap": bool(has_hair_flow),
     }
 
     # ---- symmetry ----
@@ -334,7 +336,10 @@ def build_capability_report(
     _tally(hv_mode != "affine_25d_only", f"Head turn morph: {hv_detail}", f"Head turn morph: {hv_detail}")
     _tally(
         has_normal,
-        "2.5D lighting: normal map present" + (" + specular mask" if has_specular else "") + (" + depth map" if has_depth else ""),
+        "2.5D lighting: normal map present"
+        + (" + specular mask" if has_specular else "")
+        + (" + depth map" if has_depth else "")
+        + (" + hair flow map" if has_hair_flow else ""),
         "2.5D lighting: no normal map; lighting disabled (flat shading).",
     )
     _tally(all_paired, f"Symmetry: {len(paired_parts)} paired left/right part(s).", f"Symmetry: unpaired part(s): {', '.join(unpaired_parts) or 'none detected'}.")
@@ -784,6 +789,9 @@ def build_fidelity_diagnostics(
     min_tex_ratio: float = 0.72,
     min_tex_mae: float = 1.5,
     max_dark_inflation: float = 1.35,
+    jaw_max_dark_delta: float = 35.0,
+    jaw_max_jitter_pct: float = 10.0,
+    min_back_hair_cov_pct: float = 75.0,
 ) -> dict:
     """Pixel-fidelity diagnostics (does NOT alter the 11-check Cubism audit score).
 
@@ -794,6 +802,14 @@ def build_fidelity_diagnostics(
        resting opaque normal-blend layer's unoccluded interior for AI brushwork over-smoothing
        (`lapRmsRatio < 0.72 && MAE > 1.5` where `origLapRms >= 2.0`) and muddy dark-pixel
        inflation (`darkInflation > 1.35 && netIncrease >= 2%`).
+    3. `jawlineFidelity`: Quantitative chin/jawline checks on `face_base`:
+       - `jawInnerDarkDelta` (`<= 35.0`): luminance drop on the interior rim band right inside
+         the lower jawline relative to clean cheek/chin skin (catches muddy/dark chin seams).
+       - `jawJitterPct` (`<= 10.0%`): fraction of lower jawline columns deviating > 1.5 px from
+         a smooth 5-tap curve (catches sawtooth/jagged cuts without penalizing clean V-chins).
+    4. `backHairCoverage`: When back-hair layers bracket `face_base` horizontally behind the head,
+       verifies `backHairFaceCovPct >= 75.0%` over the eroded upper/mid face core so head turns
+       do not reveal hollow cutouts behind the face.
     """
     cw = int(_num((rig.get("canvas") or {}).get("width"), 0))
     ch = int(_num((rig.get("canvas") or {}).get("height"), 0))
@@ -1045,6 +1061,180 @@ def build_fidelity_diagnostics(
                     ),
                 })
 
+    # ---- 3. Quantitative jawline fidelity (jawInnerDarkDelta & jawJitterPct on face_base) ----
+    jaw_checked = False
+    jaw_layer_id: str | None = None
+    jaw_inner_dark_delta: float | None = None
+    jaw_jitter_pct: float | None = None
+    jaw_dark_ok = True
+    jaw_jitter_ok = True
+    jaw_columns_checked = 0
+
+    face_entry = next(((l, op) for l, op in resting if FACE_BASE_RE.search(l["id"])), None)
+    if face_entry is not None and cv2 is not None:
+        fl, _ = face_entry
+        jaw_layer_id = fl["id"]
+        farr = images[fl["id"]]
+        fg_face = farr[:, :, 3] >= 200
+        ys_f, xs_f = np.nonzero(fg_face)
+        if ys_f.size >= 256:
+            fy0, fy1 = int(ys_f.min()), int(ys_f.max()) + 1
+            fx0, fx1 = int(xs_f.min()), int(xs_f.max()) + 1
+            fh, fw = fy1 - fy0, fx1 - fx0
+            if fh >= 32 and fw >= 24:
+                jaw_checked = True
+                crop_fg = fg_face[fy0:fy1, fx0:fx1]
+                crop_luma = _luma_f32(farr[fy0:fy1, fx0:fx1, :3])
+                d_in = cv2.distanceTransform(crop_fg.astype(np.uint8), cv2.DIST_L2, 5)
+
+                yy, xx = np.mgrid[0:fh, 0:fw]
+                # Lower jawline interior rim (skip outermost 2.2px intentional ink outline)
+                rim_max = max(5.5, fh * 0.04)
+                lower_band = (yy >= int(fh * 0.72)) & (xx >= int(fw * 0.12)) & (xx <= int(fw * 0.88))
+                inner_rim = crop_fg & lower_band & (d_in >= 2.2) & (d_in <= rim_max)
+                skin_min = max(7.0, fh * 0.06)
+                skin_max = max(18.0, fh * 0.18)
+                inner_skin = crop_fg & (yy >= int(fh * 0.50)) & (d_in >= skin_min) & (d_in <= skin_max)
+                if int(inner_rim.sum()) >= 24 and int(inner_skin.sum()) >= 48:
+                    skin_med = float(np.median(crop_luma[inner_skin]))
+                    rim_p20 = float(np.percentile(crop_luma[inner_rim], 20.0))
+                    jaw_inner_dark_delta = max(0.0, skin_med - rim_p20)
+                    jaw_dark_ok = jaw_inner_dark_delta <= float(jaw_max_dark_delta)
+                    if not jaw_dark_ok:
+                        warnings.append({
+                            "rule": "jawInnerDarkDelta",
+                            "severity": "warning",
+                            "subject": f"layer:{jaw_layer_id}",
+                            "detail": (
+                                f"Lower jawline interior rim on '{jaw_layer_id}' is {jaw_inner_dark_delta:.1f} luma "
+                                f"darker than adjacent chin/cheek skin (> {jaw_max_dark_delta:.1f}); clean up dark jaw "
+                                "fringe or re-cut face_base cleanly."
+                            ),
+                        })
+
+                # Lower jawline contour jitter (deviation from 5-tap Gaussian curve over central 64% span)
+                x_start = int(fw * 0.18)
+                x_end = max(x_start + 1, int(fw * 0.82))
+                y_mid = int(fh * 0.50)
+                lower_fg = crop_fg[y_mid:, x_start:x_end]
+                has_col = lower_fg.any(axis=0)
+                # Bottom-most opaque y per column in lower half
+                rev_idx = np.argmax(lower_fg[::-1, :], axis=0)
+                y_bot_all = (lower_fg.shape[0] - 1 - rev_idx).astype(np.float32)
+
+                # Longest contiguous valid column run
+                best_run: tuple[int, int] = (0, 0)
+                run_s = -1
+                for ci, ok_c in enumerate(has_col):
+                    if ok_c and run_s < 0:
+                        run_s = ci
+                    elif not ok_c and run_s >= 0:
+                        if ci - run_s > best_run[1] - best_run[0]:
+                            best_run = (run_s, ci)
+                        run_s = -1
+                if run_s >= 0 and len(has_col) - run_s > best_run[1] - best_run[0]:
+                    best_run = (run_s, len(has_col))
+
+                rs, re_ = best_run
+                if re_ - rs >= 16:
+                    y_prof = y_bot_all[rs:re_]
+                    jaw_columns_checked = int(y_prof.size)
+                    kern = np.array([1.0, 4.0, 6.0, 4.0, 1.0], dtype=np.float32) / 16.0
+                    padded = np.pad(y_prof, (2, 2), mode="edge")
+                    y_smooth = np.convolve(padded, kern, mode="valid")
+                    jitter_mask = np.abs(y_prof - y_smooth) > 1.5
+                    jaw_jitter_pct = 100.0 * float(jitter_mask.mean())
+                    jaw_jitter_ok = jaw_jitter_pct <= float(jaw_max_jitter_pct)
+                    if not jaw_jitter_ok:
+                        warnings.append({
+                            "rule": "jawJitterPct",
+                            "severity": "warning",
+                            "subject": f"layer:{jaw_layer_id}",
+                            "detail": (
+                                f"Lower jawline contour on '{jaw_layer_id}' has {jaw_jitter_pct:.1f}% jagged columns "
+                                f"(> {jaw_max_jitter_pct:.1f}% across {jaw_columns_checked} cols); smooth alpha edge."
+                            ),
+                        })
+
+    # ---- 4. Back-hair coverage behind face_base (backHairFaceCovPct >= 75%) ----
+    bh_checked = False
+    bh_ok = True
+    bh_cov_pct: float | None = None
+    bh_layers_used: list[str] = []
+    if face_entry is not None and cw > 0 and ch > 0:
+        fl, _ = face_entry
+        fz = _num(fl.get("zIndex"), 0.0)
+        farr = images[fl["id"]]
+        frect = _layer_rect_int(fl, farr, cw, ch)
+        back_hairs = [
+            l for l, _ in resting if BACK_HAIR_RE.search(l["id"]) and _num(l.get("zIndex"), 0.0) < fz
+        ]
+        if frect is not None and back_hairs:
+            fx0_l, fy0_l, fsx0, fsy0, fsx1, fsy1 = frect
+            fsub = farr[fsy0 - fy0_l : fsy1 - fy0_l, fsx0 - fx0_l : fsx1 - fx0_l]
+            f_opaque = fsub[:, :, 3] >= 180
+            ys_fc, xs_fc = np.nonzero(f_opaque)
+            if ys_fc.size >= 256:
+                ly0, ly1 = int(ys_fc.min()), int(ys_fc.max()) + 1
+                lx0, lx1 = int(xs_fc.min()), int(xs_fc.max()) + 1
+                lfh, lfw = ly1 - ly0, lx1 - lx0
+                # Canvas band spanning horizontally beyond face sides to test if back hair surrounds head
+                pad_x = max(8, int(lfw * 0.45))
+                bx_s0 = max(0, fsx0 + lx0 - pad_x)
+                bx_s1 = min(cw, fsx0 + lx1 + pad_x)
+                by_s0 = fsy0 + ly0  # canvas y0 of face
+                by_s1 = fsy0 + ly1
+                bh_band = np.zeros((by_s1 - by_s0, bx_s1 - bx_s0), dtype=bool)
+                for bhl in back_hairs:
+                    bh_layers_used.append(bhl["id"])
+                    bh_arr = images[bhl["id"]]
+                    bh_rect = _layer_rect_int(bhl, bh_arr, cw, ch)
+                    if bh_rect is None:
+                        continue
+                    bx0_l, by0_l, bsx0, bsy0, bsx1, bsy1 = bh_rect
+                    ix0, iy0 = max(bx_s0, bsx0), max(by_s0, bsy0)
+                    ix1, iy1 = min(bx_s1, bsx1), min(by_s1, bsy1)
+                    if ix1 <= ix0 or iy1 <= iy0:
+                        continue
+                    bh_band[iy0 - by_s0 : iy1 - by_s0, ix0 - bx_s0 : ix1 - bx_s0] |= (
+                        bh_arr[iy0 - by0_l : iy1 - by0_l, ix0 - bx0_l : ix1 - bx0_l, 3] >= 180
+                    )
+
+                face_rel_x0 = (fsx0 + lx0) - bx_s0
+                face_rel_x1 = (fsx0 + lx1) - bx_s0
+                face_mid_x = (face_rel_x0 + face_rel_x1) // 2
+                has_left_hair = bool(bh_band[:, :face_mid_x].sum() >= 32)
+                has_right_hair = bool(bh_band[:, face_mid_x:].sum() >= 32)
+
+                face_core = f_opaque[ly0:ly1, lx0:lx1].copy()
+                if cv2 is not None and min(lfh, lfw) >= 24:
+                    er = max(3, int(min(lfh, lfw) * 0.04))
+                    k_er = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (er * 2 + 1, er * 2 + 1))
+                    face_core = cv2.erode(face_core.astype(np.uint8), k_er) > 0
+                # Upper & middle 80% of face (chin tip naturally rests over neck)
+                face_core[int(lfh * 0.80) :, :] = False
+                core_px = int(face_core.sum())
+                if core_px >= 64:
+                    bh_on_face = bh_band[:, face_rel_x0:face_rel_x1]
+                    cov_px = int((bh_on_face & face_core).sum())
+                    cov_pct = 100.0 * float(cov_px) / float(core_px)
+                    # Only enforce when back hair actually frames both sides of the head or overlaps >=10%
+                    if (has_left_hair and has_right_hair) or cov_pct >= 10.0:
+                        bh_checked = True
+                        bh_cov_pct = cov_pct
+                        bh_ok = cov_pct >= float(min_back_hair_cov_pct)
+                        if not bh_ok:
+                            warnings.append({
+                                "rule": "backHairFaceCoverage",
+                                "severity": "warning",
+                                "subject": f"layer:{','.join(bh_layers_used)}",
+                                "detail": (
+                                    f"Back hair covers only {cov_pct:.1f}% of the face core behind '{fl['id']}' "
+                                    f"(< {min_back_hair_cov_pct:.1f}%); fill hollow head cutout in hair_back to prevent "
+                                    "bald gaps on head turns."
+                                ),
+                            })
+
     return {
         "warningCount": len(warnings),
         "warnings": warnings,
@@ -1065,6 +1255,25 @@ def build_fidelity_diagnostics(
             "maxDarkInflation": round(max_dark_infl, 4),
             "flaggedLayers": vis_flagged,
             "layers": vis_layers_out,
+        },
+        "jawlineFidelity": {
+            "ok": bool(jaw_dark_ok and jaw_jitter_ok),
+            "checked": jaw_checked,
+            "layerId": jaw_layer_id,
+            "jawInnerDarkDelta": round(jaw_inner_dark_delta, 2) if jaw_inner_dark_delta is not None else None,
+            "jawDarkThreshold": float(jaw_max_dark_delta),
+            "jawDarkPassed": bool(jaw_dark_ok),
+            "jawJitterPct": round(jaw_jitter_pct, 2) if jaw_jitter_pct is not None else None,
+            "jawJitterThreshold": float(jaw_max_jitter_pct),
+            "jawJitterPassed": bool(jaw_jitter_ok),
+            "columnsChecked": jaw_columns_checked,
+        },
+        "backHairCoverage": {
+            "ok": bool(bh_ok),
+            "checked": bh_checked,
+            "layers": bh_layers_used,
+            "backHairFaceCovPct": round(bh_cov_pct, 2) if bh_cov_pct is not None else None,
+            "threshold": float(min_back_hair_cov_pct),
         },
     }
 

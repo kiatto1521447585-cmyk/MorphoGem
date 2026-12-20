@@ -752,7 +752,7 @@ def test_full_live2d_pipeline() -> dict:
         assert cap_full["mouth"]["mode"] == "viseme_layers", cap_full["mouth"]
         assert cap_full["headTurnMorph"]["mode"] == "2way_optical_flow", cap_full["headTurnMorph"]
         assert cap_full["headTurnMorph"]["available"] is True and cap_full["headTurnMorph"]["hasAll4Cardinal"] is False
-        assert cap_full["lighting25d"] == {"hasNormalMap": True, "hasSpecularMask": True, "hasDepthMap": True}
+        assert cap_full["lighting25d"] == {"hasNormalMap": True, "hasSpecularMask": True, "hasDepthMap": True, "hasHairFlowMap": False}
         assert cap_full["symmetry"]["allSymmetricPaired"] is True, cap_full["symmetry"]
         assert sorted(cap_full["symmetry"]["pairedParts"]) == ["eye_closed", "eye_iris", "eye_white"], cap_full["symmetry"]
         assert cap_full["gesturesAndPoses"]["hasVariantToggle"] is False
@@ -1544,7 +1544,7 @@ def test_package2_overlap_ownership_capability() -> dict:
             "hasAll4Cardinal": False,
             "detail": cap_min["headTurnMorph"]["detail"],
         }
-        assert cap_min["lighting25d"] == {"hasNormalMap": False, "hasSpecularMask": False, "hasDepthMap": False}
+        assert cap_min["lighting25d"] == {"hasNormalMap": False, "hasSpecularMask": False, "hasDepthMap": False, "hasHairFlowMap": False}
         assert cap_min["symmetry"]["pairedParts"] == ["brow"], cap_min["symmetry"]
         assert sorted(cap_min["symmetry"]["unpairedParts"]) == ["eye_l_white"], cap_min["symmetry"]
         assert cap_min["symmetry"]["allSymmetricPaired"] is False
@@ -1633,7 +1633,7 @@ def test_package2_overlap_ownership_capability() -> dict:
         assert cap_rich["headTurnMorph"]["available"] is True
         assert cap_rich["headTurnMorph"]["hasAll4Cardinal"] is True
         assert sorted(cap_rich["headTurnMorph"]["views"]) == ["down", "left", "right", "up"]
-        assert cap_rich["lighting25d"] == {"hasNormalMap": True, "hasSpecularMask": True, "hasDepthMap": True}
+        assert cap_rich["lighting25d"] == {"hasNormalMap": True, "hasSpecularMask": True, "hasDepthMap": True, "hasHairFlowMap": False}
         assert cap_rich["symmetry"]["allSymmetricPaired"] is True, cap_rich["symmetry"]
         for pair in ("eye_closed", "eye_white", "ear", "hair_side", "arm"):
             assert pair in cap_rich["symmetry"]["pairedParts"], (pair, cap_rich["symmetry"])
@@ -2610,6 +2610,230 @@ def test_s_tier_fidelity_tools() -> dict:
         }
 
 
+def test_a_tier_bake_jaw_backhair_tools() -> dict:
+    """Unit & integration tests for A-tier clean-room enhancements:
+      1. build_lighting.py --bake-surface (zero-AI EDT volume normals, structure-tensor hair_flow.png,
+         material-aware specular_mask.png, calibrated depth_base.png, rig.json + audit_rig integration)
+      2. audit_rig.py quantitative jaw & back-hair fidelity checks:
+         - jawInnerDarkDelta (clean 2px ink lineart passes; 5px muddy inner jaw dark fringe fails)
+         - jawJitterPct (clean smooth V-chin passes; jagged sawtooth chin fails)
+         - backHairFaceCovPct (full back hair passes; hollow cutout behind face fails)
+    """
+    print("[10/10] Testing A-tier --bake-surface lighting/hair-flow & jaw/back-hair fidelity audits ...")
+    import audit_rig  # noqa: E402
+
+    h, w = 256, 256
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+
+    def _make_clean_v_face(dirty_jaw: bool = False, jagged_jaw: bool = False) -> np.ndarray:
+        """Build a clean anime-style face silhouette (rounded forehead + crisp V-chin)."""
+        arr = np.zeros((h, w, 4), dtype=np.uint8)
+        cx, cy = 128.0, 124.0
+        # Upper ellipse (y <= 136) + crisp linear V-chin (136 < y <= 200)
+        dx = np.abs(xx - cx)
+        upper = ((xx - cx) / 64.0) ** 2 + ((yy - cy) / 62.0) ** 2 <= 1.0
+        # At y=136, ellipse half-width ~ 62.8 -> tapers smoothly to apex at y=198
+        chin_y_max = 134.0 + 64.0 * np.clip(1.0 - dx / 62.5, 0.0, 1.0)
+        if jagged_jaw:
+            # Sawtooth +/- 4px vertical roughness directly along the sloped V-chin boundary
+            tooth = np.where((xx.astype(np.int32) // 2) % 2 == 0, 4.0, -4.0)
+            lower = (yy > 134.0) & (dx <= 62.5) & (yy <= chin_y_max + tooth)
+        else:
+            lower = (yy > 134.0) & (dx <= 62.5) & (yy <= chin_y_max)
+        fg = upper | lower
+        arr[fg, :3] = np.array([232, 198, 178], dtype=np.uint8)
+        arr[fg, 3] = 255
+
+        # Intentional crisp 1.8px dark ink outline along silhouette (must NOT trigger jawInnerDarkDelta!)
+        d_in = cv2.distanceTransform(fg.astype(np.uint8), cv2.DIST_L2, 5)
+        ink = fg & (d_in <= 1.8)
+        arr[ink, :3] = np.array([72, 54, 48], dtype=np.uint8)
+
+        if dirty_jaw:
+            # 5px muddy dark smudge inside lower jawline rim (d_in in [2.0, 6.0])
+            smudge = fg & (yy >= 165.0) & (d_in >= 2.0) & (d_in <= 6.2)
+            arr[smudge, :3] = np.array([96, 82, 76], dtype=np.uint8)
+        return arr
+
+    # Hair front with strong vertical strand stripes -> hair_flow tangent must point vertically (|ty| > 0.85)
+    hair_front = np.zeros((h, w, 4), dtype=np.uint8)
+    hf_mask = (yy >= 44) & (yy < 118) & (xx >= 58) & (xx < 198)
+    stripe = 38.0 * np.sin(xx * 0.72)
+    hair_front[hf_mask, 0] = np.clip(92 + stripe[hf_mask], 15, 235).astype(np.uint8)
+    hair_front[hf_mask, 1] = np.clip(84 + stripe[hf_mask], 15, 235).astype(np.uint8)
+    hair_front[hf_mask, 2] = np.clip(118 + stripe[hf_mask], 15, 235).astype(np.uint8)
+    hair_front[hf_mask, 3] = 255
+
+    # Full back hair covering cleanly behind head
+    hair_back_full = np.zeros((h, w, 4), dtype=np.uint8)
+    hb_mask = (yy >= 34) & (yy < 224) & (xx >= 42) & (xx < 214)
+    hair_back_full[hb_mask, :3] = np.array([78, 70, 102], dtype=np.uint8)
+    hair_back_full[hb_mask, 3] = 255
+
+    # Hollow back hair with big bald cutout behind face core
+    hair_back_hollow = hair_back_full.copy()
+    cutout = ((xx - 128.0) / 56.0) ** 2 + ((yy - 122.0) / 56.0) ** 2 <= 1.0
+    hair_back_hollow[cutout, 3] = 0
+
+    clean_face = _make_clean_v_face(dirty_jaw=False, jagged_jaw=False)
+    dirty_face = _make_clean_v_face(dirty_jaw=True, jagged_jaw=False)
+    jagged_face = _make_clean_v_face(dirty_jaw=False, jagged_jaw=True)
+
+    with tempfile.TemporaryDirectory(prefix="mgem_a_tier_") as td:
+        cdir = Path(td) / "a-tier-char"
+        ldir = cdir / "layers"
+        ldir.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(hair_back_full, "RGBA").save(str(ldir / "hair_back.png"), format="PNG")
+        Image.fromarray(clean_face, "RGBA").save(str(ldir / "face_base.png"), format="PNG")
+        Image.fromarray(hair_front, "RGBA").save(str(ldir / "hair_front.png"), format="PNG")
+
+        rig_doc = {
+            "version": "1.0",
+            "characterId": "a-tier-char",
+            "name": "A-Tier Test",
+            "canvas": {"width": w, "height": h},
+            "bones": [{"id": "root", "name": "Root", "parentId": None, "pivot": {"x": 128, "y": 240}, "bindings": []}],
+            "layers": [
+                {"id": "hair_back", "cubismId": "ArtMeshHairBack", "name": "Hair Back", "group": "Hair",
+                 "src": "layers/hair_back.png", "zIndex": 10, "depth": -0.4,
+                 "bbox": {"x": 0, "y": 0, "width": w, "height": h},
+                 "pivot": {"x": 128, "y": 120}, "boneId": "root", "meshGrid": [4, 4], "defaultVisible": True, "bindings": []},
+                {"id": "face_base", "cubismId": "ArtMeshFace", "name": "Face", "group": "Face",
+                 "src": "layers/face_base.png", "zIndex": 20, "depth": 0.2,
+                 "bbox": {"x": 0, "y": 0, "width": w, "height": h},
+                 "pivot": {"x": 128, "y": 130}, "boneId": "root", "meshGrid": [6, 6], "defaultVisible": True, "bindings": []},
+                {"id": "hair_front", "cubismId": "ArtMeshHairFront", "name": "Hair Front", "group": "Hair",
+                 "src": "layers/hair_front.png", "zIndex": 30, "depth": 0.6,
+                 "bbox": {"x": 0, "y": 0, "width": w, "height": h},
+                 "pivot": {"x": 128, "y": 80}, "boneId": "root", "meshGrid": [4, 4], "defaultVisible": True, "bindings": []},
+            ],
+            "parameters": [{"id": "ParamBreath", "name": "Breath", "group": "Body", "min": 0, "max": 1, "default": 0}],
+            "physics": [],
+            "expressions": [{"id": "neutral", "name": "Neutral", "params": {"ParamBreath": 0}}],
+            "motions": [{
+                "id": "idle", "name": "Idle", "category": "idle", "loop": True, "duration": 2.0,
+                "keyframes": [
+                    {"time": 0.0, "params": {"ParamBreath": 0}},
+                    {"time": 1.0, "params": {"ParamBreath": 1}},
+                    {"time": 2.0, "params": {"ParamBreath": 0}},
+                ],
+            }],
+        }
+        (cdir / "rig.json").write_text(json.dumps(rig_doc, indent=2), encoding="utf-8")
+
+        # 1. Run build_lighting.py --bake-surface --update-rig (ZERO AI maps & NO base_neutral.png!)
+        _, lt_out, _ = run_cli(
+            LIVE2D_DIR / "build_lighting.py",
+            ["--character-dir", str(cdir), "--bake-surface", "--update-rig"],
+        )
+        lt_res = json.loads(lt_out)
+        assert lt_res["ok"] is True and lt_res["mode"] == "baked"
+        for key in ("normalMap", "hairFlowMap", "specularMask", "depthMapBase"):
+            assert key in lt_res["lighting"], f"Missing baked lighting key {key}: {lt_res}"
+            assert (cdir / lt_res["lighting"][key]).is_file()
+
+        # Verify normal_map.png: strictly (128,128,255) outside silhouette, unit-normalized inside,
+        # and face dome slopes left (-X) on left cheek and right (+X) on right cheek.
+        n_u8 = np.asarray(Image.open(cdir / "lighting/normal_map.png").convert("RGB"), dtype=np.uint8)
+        assert tuple(int(v) for v in n_u8[5, 5]) == (128, 128, 255), f"Outside normal not flat: {n_u8[5, 5]}"
+        n_f = n_u8.astype(np.float32) / 255.0 * 2.0 - 1.0
+        left_cheek_nx = float(n_f[130, 74, 0])
+        right_cheek_nx = float(n_f[130, 182, 0])
+        assert left_cheek_nx < -0.05 and right_cheek_nx > 0.05, (
+            f"Expected rounded dome normals (-X left, +X right), got L={left_cheek_nx:.3f}, R={right_cheek_nx:.3f}"
+        )
+
+        # Verify hair_flow.png: vertical strand stripes -> unit tangent mostly vertical (|ty| > 0.85),
+        # non-hair background strictly (128, 128, 0).
+        hf_u8 = np.asarray(Image.open(cdir / "lighting/hair_flow.png").convert("RGB"), dtype=np.uint8)
+        assert tuple(int(v) for v in hf_u8[5, 5]) == (128, 128, 0), f"Outside hair_flow not neutral: {hf_u8[5, 5]}"
+        assert int(hf_u8[80, 128, 2]) >= 240, f"Expected hair mask active in hair_front, got B={hf_u8[80, 128, 2]}"
+        tx = (float(hf_u8[80, 128, 0]) / 255.0) * 2.0 - 1.0
+        ty = (float(hf_u8[80, 128, 1]) / 255.0) * 2.0 - 1.0
+        assert abs(ty) > 0.85 and abs(tx) < 0.45, f"Expected vertical strand flow, got ({tx:.3f}, {ty:.3f})"
+
+        # Verify specular_mask.png: hair gloss > matte face gloss
+        sp_u8 = np.asarray(Image.open(cdir / "lighting/specular_mask.png").convert("RGB"), dtype=np.uint8)
+        assert int(sp_u8[80, 128, 0]) > int(sp_u8[150, 128, 0]) + 40, (
+            f"Expected higher gloss on hair ({sp_u8[80, 128, 0]}) than matte skin ({sp_u8[150, 128, 0]})"
+        )
+
+        # Verify depth_base.png: 0 outside silhouette, positive inside
+        dp_u8 = np.asarray(Image.open(cdir / "lighting/depth_base.png").convert("L"), dtype=np.uint8)
+        assert int(dp_u8[5, 5]) == 0 and int(dp_u8[130, 128]) > 80
+
+        # Verify audit_rig recognizes hairFlowMap & passes clean jaw + clean back hair
+        clean_rc, clean_out, _ = run_cli(
+            LIVE2D_DIR / "audit_rig.py",
+            ["--character-dir", str(cdir), "--strict-fidelity", "--json"],
+        )
+        assert clean_rc == 0, f"Expected clean A-tier rig to pass --strict-fidelity, got rc={clean_rc}"
+        clean_man = json.loads(clean_out)
+        assert clean_man["capabilityReport"]["lighting25d"]["hasHairFlowMap"] is True
+        opt_chk = next(c for c in clean_man["cubismAudit"]["checks"] if c["id"] == "optional_assets")
+        assert opt_chk["passed"] is True and "lighting.hairFlowMap" in opt_chk["detail"]
+        fd_clean = clean_man["fidelityDiagnostics"]
+        assert fd_clean["jawlineFidelity"]["ok"] is True, f"Clean V-chin failed: {fd_clean['jawlineFidelity']}"
+        assert fd_clean["jawlineFidelity"]["jawInnerDarkDelta"] <= 35.0
+        assert fd_clean["jawlineFidelity"]["jawJitterPct"] <= 10.0
+        assert fd_clean["backHairCoverage"]["ok"] is True
+        assert fd_clean["backHairCoverage"]["backHairFaceCovPct"] >= 95.0
+
+        # 2a. Dirty jaw fringe -> caught by jawInnerDarkDelta + --strict-fidelity
+        Image.fromarray(dirty_face, "RGBA").save(str(ldir / "face_base.png"), format="PNG")
+        rc_dirty, out_dirty, _ = run_cli(
+            LIVE2D_DIR / "audit_rig.py",
+            ["--character-dir", str(cdir), "--strict-fidelity", "--json"],
+            expect_ok=False,
+        )
+        assert rc_dirty == 1
+        fd_dirty = json.loads(out_dirty)["fidelityDiagnostics"]
+        assert fd_dirty["jawlineFidelity"]["jawDarkPassed"] is False
+        assert fd_dirty["jawlineFidelity"]["jawInnerDarkDelta"] > 35.0
+
+        # 2b. Jagged sawtooth jaw -> caught by jawJitterPct + --strict-fidelity
+        Image.fromarray(jagged_face, "RGBA").save(str(ldir / "face_base.png"), format="PNG")
+        rc_jag, out_jag, _ = run_cli(
+            LIVE2D_DIR / "audit_rig.py",
+            ["--character-dir", str(cdir), "--strict-fidelity", "--json"],
+            expect_ok=False,
+        )
+        assert rc_jag == 1
+        fd_jag = json.loads(out_jag)["fidelityDiagnostics"]
+        assert fd_jag["jawlineFidelity"]["jawJitterPassed"] is False
+        assert fd_jag["jawlineFidelity"]["jawJitterPct"] > 10.0
+
+        # 2c. Hollow back hair behind clean face -> caught by backHairFaceCovPct + --strict-fidelity
+        Image.fromarray(clean_face, "RGBA").save(str(ldir / "face_base.png"), format="PNG")
+        Image.fromarray(hair_back_hollow, "RGBA").save(str(ldir / "hair_back.png"), format="PNG")
+        rc_bh, out_bh, _ = run_cli(
+            LIVE2D_DIR / "audit_rig.py",
+            ["--character-dir", str(cdir), "--strict-fidelity", "--json"],
+            expect_ok=False,
+        )
+        assert rc_bh == 1
+        fd_bh = json.loads(out_bh)["fidelityDiagnostics"]
+        assert fd_bh["backHairCoverage"]["ok"] is False
+        assert fd_bh["backHairCoverage"]["backHairFaceCovPct"] < 75.0
+
+        print(
+            f"  PASS A-tier tools: baked(flowTy={ty:.2f}, cheekNx={left_cheek_nx:.2f}/{right_cheek_nx:.2f}), "
+            f"jawDark({fd_clean['jawlineFidelity']['jawInnerDarkDelta']}->{fd_dirty['jawlineFidelity']['jawInnerDarkDelta']}), "
+            f"jawJitter({fd_clean['jawlineFidelity']['jawJitterPct']}%->{fd_jag['jawlineFidelity']['jawJitterPct']}%), "
+            f"backHairCov({fd_clean['backHairCoverage']['backHairFaceCovPct']}%->{fd_bh['backHairCoverage']['backHairFaceCovPct']}%)"
+        )
+        return {
+            "bakedMode": lt_res["mode"],
+            "hairFlowTy": round(ty, 3),
+            "cleanJawDark": fd_clean["jawlineFidelity"]["jawInnerDarkDelta"],
+            "dirtyJawDark": fd_dirty["jawlineFidelity"]["jawInnerDarkDelta"],
+            "cleanJawJitterPct": fd_clean["jawlineFidelity"]["jawJitterPct"],
+            "jaggedJawJitterPct": fd_jag["jawlineFidelity"]["jawJitterPct"],
+            "cleanBackHairCovPct": fd_clean["backHairCoverage"]["backHairFaceCovPct"],
+            "hollowBackHairCovPct": fd_bh["backHairCoverage"]["backHairFaceCovPct"],
+        }
+
+
 def main() -> int:
     _configure_stdio_utf8()
     results = {
@@ -2622,6 +2846,7 @@ def main() -> int:
         "package2OverlapOwnershipCapability": test_package2_overlap_ownership_capability(),
         "package3StabilityAndGuards": test_package3_stability_and_guards(),
         "sTierFidelityTools": test_s_tier_fidelity_tools(),
+        "aTierBakeJawBackHair": test_a_tier_bake_jaw_backhair_tools(),
     }
     print("\nALL TESTS PASSED:")
     print(json.dumps(results, indent=2, ensure_ascii=False))

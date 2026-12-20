@@ -270,14 +270,17 @@ async function decodeRigFromFilesMap(rig, files, baseDir = '', meta = {}) {
     }
   }
 
-  // Optional 2.5D normalMap + specularMask (from rig.lighting or upstream live2d_layers.data.lighting)
+  // Optional 2.5D normalMap + specularMask + depthMap + hairFlowMap (from rig.lighting or upstream live2d_layers.data.lighting)
   let normalMapImage = null;
   let specularMaskImage = null;
   let depthMapImage = null;
+  let hairFlowMapImage = null;
   const normPath = meta.normalMapPath || rig?.lighting?.normalMap || '';
   const specPath = meta.specularMaskPath || rig?.lighting?.specularMask || '';
   const rawDepthPath = meta.depthMapPath || rig?.lighting?.depthMapBase || rig?.lighting?.depthMap || rig?.lighting?.depthMapDoc?.path || rig?.lighting?.depthBaseDoc?.path || '';
   const depthPath = typeof rawDepthPath === 'string' ? rawDepthPath : (rawDepthPath?.path || '');
+  const rawHairFlowPath = meta.hairFlowMapPath || rig?.lighting?.hairFlowMap || rig?.lighting?.hairFlowDoc?.path || '';
+  const hairFlowPath = typeof rawHairFlowPath === 'string' ? rawHairFlowPath : (rawHairFlowPath?.path || '');
   if (normPath) {
     if (!isSafeRelativeAssetPath(normPath)) {
       console.warn(`[viewport-2d] Ignored unsafe normalMap path: ${normPath}`);
@@ -320,6 +323,20 @@ async function decodeRigFromFilesMap(rig, files, baseDir = '', meta = {}) {
   } else if (depthPath) {
     console.warn(`[viewport-2d] Ignored unsafe depthMap path: ${depthPath}`);
   }
+  if (hairFlowPath && isSafeRelativeAssetPath(hairFlowPath)) {
+    const hfHit = lookupFileBytes(files, hairFlowPath, baseDir)
+      || lookupFileBytes(files, 'lighting/hair_flow.png', baseDir)
+      || lookupFileBytes(files, 'hair_flow.png', baseDir);
+    if (hfHit) {
+      try {
+        hairFlowMapImage = await bytesToImage(hfHit.bytes, guessMime(hfHit.key));
+      } catch {
+        // ignore
+      }
+    }
+  } else if (hairFlowPath) {
+    console.warn(`[viewport-2d] Ignored unsafe hairFlowMap path: ${hairFlowPath}`);
+  }
 
   return {
     rig,
@@ -329,6 +346,7 @@ async function decodeRigFromFilesMap(rig, files, baseDir = '', meta = {}) {
     normalMapImage,
     specularMaskImage,
     depthMapImage,
+    hairFlowMapImage,
     audit: meta.audit || auditRigDocument(rig),
     isDemo: false,
     sourceLabel: meta.sourceLabel || rig.name || '2.5D Rig',
@@ -350,6 +368,7 @@ function findProjectLive2DSource(project, files) {
     let normalMapPath = '';
     let specularMaskPath = '';
     let depthMapPath = '';
+    let hairFlowMapPath = '';
     let headMorphFallbackPath = '';
     const inEdges = edges.filter(e => (e.toNode || e.to) === rigNode.id);
     const upstreamNodes = inEdges
@@ -388,12 +407,20 @@ function findProjectLive2DSource(project, files) {
       if (!depthMapPath && depthRef) {
         depthMapPath = typeof depthRef === 'string' ? depthRef : (depthRef.path || '');
       }
+      const hfRef = ld.lighting?.hairFlowMap || ld.lighting?.hairFlowDoc;
+      if (!hairFlowMapPath && hfRef) {
+        hairFlowMapPath = typeof hfRef === 'string' ? hfRef : (hfRef.path || '');
+      }
     }
     if (!depthMapPath) {
       const depthFallback = ['lighting/depth_base.png', 'depth_base.png'].find(p => Boolean(lookupFileBytes(files, p, '')));
       if (depthFallback) depthMapPath = depthFallback;
     }
-    return { layerPathById, viewPathByKey, normalMapPath, specularMaskPath, depthMapPath, headMorphFallbackPath };
+    if (!hairFlowMapPath) {
+      const hfFallback = ['lighting/hair_flow.png', 'hair_flow.png'].find(p => Boolean(lookupFileBytes(files, p, '')));
+      if (hfFallback) hairFlowMapPath = hfFallback;
+    }
+    return { layerPathById, viewPathByKey, normalMapPath, specularMaskPath, depthMapPath, hairFlowMapPath, headMorphFallbackPath };
   };
 
   // 1. Prefer activeLive2DRigNodeId (or first live2d_rig node) with registered rigDoc / rig / rigFile
@@ -407,6 +434,8 @@ function findProjectLive2DSource(project, files) {
     const dLighting = d.lighting || {};
     const nodeDepthRef = dLighting.depthMapBase || dLighting.depthMap || dLighting.depthMapDoc || dLighting.depthBaseDoc;
     const depthMapPath = hints.depthMapPath || (typeof nodeDepthRef === 'string' ? nodeDepthRef : (nodeDepthRef?.path || ''));
+    const nodeHfRef = dLighting.hairFlowMap || dLighting.hairFlowDoc;
+    const hairFlowMapPath = hints.hairFlowMapPath || (typeof nodeHfRef === 'string' ? nodeHfRef : (nodeHfRef?.path || ''));
     let audit = d.cubismAudit || d.audit || null;
     if (!audit && d.manifestDoc?.path) {
       const mBytes = files?.get?.(d.manifestDoc.path);
@@ -428,7 +457,7 @@ function findProjectLive2DSource(project, files) {
         return {
           kind: 'rig_file',
           nodeId: node.id,
-          stamp: `${node.id}:${rigRef.sha256 || rigRef.path}:${d.headMorphDoc?.sha256 || headMorphPath}:${hints.normalMapPath}:${depthMapPath}:${d.completedStamp || ''}`,
+          stamp: `${node.id}:${rigRef.sha256 || rigRef.path}:${d.headMorphDoc?.sha256 || headMorphPath}:${hints.normalMapPath}:${depthMapPath}:${hairFlowMapPath}:${d.completedStamp || ''}`,
           rigPath: rigRef.path,
           rigBytes: bytes,
           headMorphPath,
@@ -437,6 +466,7 @@ function findProjectLive2DSource(project, files) {
           normalMapPath: hints.normalMapPath,
           specularMaskPath: hints.specularMaskPath,
           depthMapPath,
+          hairFlowMapPath,
           audit,
           label: node.params?.title || project?.name || 'Project 2.5D Rig',
         };
@@ -446,7 +476,7 @@ function findProjectLive2DSource(project, files) {
       return {
         kind: 'rig_inline',
         nodeId: node.id,
-        stamp: `${node.id}:inline:${d.completedStamp || d.rigDoc.layers.length}:${depthMapPath}`,
+        stamp: `${node.id}:inline:${d.completedStamp || d.rigDoc.layers.length}:${depthMapPath}:${hairFlowMapPath}`,
         rig: d.rigDoc,
         baseDir: d.baseDir || '',
         headMorphPath,
@@ -455,6 +485,7 @@ function findProjectLive2DSource(project, files) {
         normalMapPath: hints.normalMapPath,
         specularMaskPath: hints.specularMaskPath,
         depthMapPath,
+        hairFlowMapPath,
         audit,
         label: node.params?.title || d.rigDoc.name || project?.name || 'Project 2.5D Rig',
       };
@@ -463,7 +494,7 @@ function findProjectLive2DSource(project, files) {
       return {
         kind: 'rig_inline',
         nodeId: node.id,
-        stamp: `${node.id}:rig:${d.completedStamp || d.rig.layers.length}:${depthMapPath}`,
+        stamp: `${node.id}:rig:${d.completedStamp || d.rig.layers.length}:${depthMapPath}:${hairFlowMapPath}`,
         rig: d.rig,
         baseDir: d.baseDir || '',
         headMorphPath,
@@ -472,6 +503,7 @@ function findProjectLive2DSource(project, files) {
         normalMapPath: hints.normalMapPath,
         specularMaskPath: hints.specularMaskPath,
         depthMapPath,
+        hairFlowMapPath,
         audit,
         label: node.params?.title || d.rig.name || project?.name || 'Project 2.5D Rig',
       };
@@ -2025,7 +2057,7 @@ export function initViewport2D(hooks = {}) {
       if (!deterministicMode) {
         currentParams = evaluateFrameParams(dt, clockSec, { liveHardware: true });
       }
-      renderer.render(currentParams);
+      renderer.render(currentParams, { dt, deterministic: deterministicMode });
     } catch (err) {
       pushCapturedError(err?.stack || err?.message || String(err));
     }
@@ -3255,6 +3287,7 @@ export function initViewport2D(hooks = {}) {
         normalMapPath: found.normalMapPath,
         specularMaskPath: found.specularMaskPath,
         depthMapPath: found.depthMapPath,
+        hairFlowMapPath: found.hairFlowMapPath,
         audit: found.audit,
         sourceLabel: found.label,
       });
@@ -3301,12 +3334,30 @@ export function initViewport2D(hooks = {}) {
         hasLighting: Boolean(renderer?.hasNormalMap()),
         hasHeadMorph: Boolean(renderer?.hasHeadMorph()),
         hasDepthMap: Boolean(renderer?.hasDepthMap?.()),
+        hasHairFlowMap: Boolean(renderer?.hasHairFlowMap?.()),
         seeThrough: Boolean(renderer?.getSeeThrough?.()),
+        eyeParallax: Boolean(renderer?.getEyeParallaxEnabled?.()),
         debugChannel: renderer?.getDebugChannel?.() || 'color',
         viewMode: renderer?.viewMode || 'stage',
         flipX: Boolean(renderer?.getFlipX?.()),
+        layers: (rig?.layers || []).map(l => ({
+          id: l.id,
+          name: l.name || l.id,
+          zIndex: Number(l.zIndex) || 0,
+          bbox: l.bbox ? { x: l.bbox.x, y: l.bbox.y, width: l.bbox.width, height: l.bbox.height } : null,
+          defaultVisible: l.defaultVisible !== false,
+          defaultOpacity: Number.isFinite(l.defaultOpacity) ? l.defaultOpacity : 1,
+        })),
         expressions: (rig?.expressions || []).map(e => ({ id: e.id, name: e.name || e.id })),
       };
+    },
+    setEyeParallax(enabled) {
+      renderer?.setEyeParallaxEnabled?.(Boolean(enabled));
+      if (paused || deterministicMode) renderer?.render?.(currentParams, { deterministic: deterministicMode });
+      return Boolean(renderer?.getEyeParallaxEnabled?.());
+    },
+    getEyeParallax() {
+      return Boolean(renderer?.getEyeParallaxEnabled?.());
     },
     setSeeThrough(enabled) {
       setSeeThroughUI(Boolean(enabled));
@@ -3529,7 +3580,7 @@ export function initViewport2D(hooks = {}) {
       updateLightingUI();
       ensureCanvasReadyForRender();
       try {
-        renderer.render(currentParams);
+        renderer.render(currentParams, { deterministic: true });
       } catch (err) {
         pushCapturedError(err?.stack || err?.message || String(err));
       }
@@ -3538,7 +3589,7 @@ export function initViewport2D(hooks = {}) {
       if (!renderer) return;
       ensureCanvasReadyForRender();
       try {
-        renderer.render(currentParams);
+        renderer.render(currentParams, { deterministic: deterministicMode });
       } catch (err) {
         pushCapturedError(err?.stack || err?.message || String(err));
       }

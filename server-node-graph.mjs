@@ -2774,13 +2774,12 @@ export async function handleNodeGraphRequest(req, res, pathname) {
         }
 
         let lightingOut = null;
-        if (body.normalMap && typeof body.normalMap === 'string') {
+        const hasRawNormal = Boolean(body.normalMap && typeof body.normalMap === 'string');
+        const wantBakeSurface = Boolean(body.bakeSurface);
+        if (hasRawNormal || wantBakeSurface) {
           const rawLightDir = path.join(tmp, 'raw_lighting');
           await fs.mkdir(rawLightDir, {recursive: true});
           await fs.mkdir(path.join(tmp, 'generated'), {recursive: true});
-
-          const rawNormalPath = path.join(rawLightDir, 'normal.png');
-          await fs.writeFile(rawNormalPath, decodeBase64OrDataUrl(body.normalMap));
 
           const basePath = path.join(tmp, 'generated', 'base_neutral.png');
           await fs.writeFile(
@@ -2788,7 +2787,14 @@ export async function handleNodeGraphRequest(req, res, pathname) {
             decodeBase64OrDataUrl(typeof body.baseImage === 'string' && body.baseImage ? body.baseImage : viewsInput.front)
           );
 
-          const ltArgs = ['--character-dir', tmp, '--normal', rawNormalPath, '--base', basePath];
+          const ltArgs = ['--character-dir', tmp, '--base', basePath];
+          if (hasRawNormal) {
+            const rawNormalPath = path.join(rawLightDir, 'normal.png');
+            await fs.writeFile(rawNormalPath, decodeBase64OrDataUrl(body.normalMap));
+            ltArgs.push('--normal', rawNormalPath);
+          } else {
+            ltArgs.push('--bake-surface');
+          }
           if (body.depthMap && typeof body.depthMap === 'string') {
             const rawDepthPath = path.join(rawLightDir, 'depth.png');
             await fs.writeFile(rawDepthPath, decodeBase64OrDataUrl(body.depthMap));
@@ -2808,9 +2814,11 @@ export async function handleNodeGraphRequest(req, res, pathname) {
           const normB64 = await readB64IfExists('lighting/normal_map.png');
           const specB64 = await readB64IfExists('lighting/specular_mask.png');
           const depthB64 = await readB64IfExists('lighting/depth_base.png');
+          const flowB64 = await readB64IfExists('lighting/hair_flow.png');
           if (normB64) lightingOut.normalMap = normB64;
           if (specB64) lightingOut.specularMask = specB64;
           if (depthB64) lightingOut.depthMapBase = depthB64;
+          if (flowB64) lightingOut.hairFlowMap = flowB64;
         }
 
         sendJson(200, {

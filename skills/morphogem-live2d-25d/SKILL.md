@@ -134,12 +134,18 @@ description: MorphoGem 2.5D/Live2D 角色拆层、骨骼网格绑定、多视角
    > 若使用 MorphoGem 3D 视口渲染的透明多视角图，可直接传 `--bbox auto --front ... --left ... --right ...`；仅当多视角渲染图本身已包含前发时，才把 `hair_front` 一并加入 `--baked`。
    > 严禁把 `hair_front` / `ahoge` 等头发类图层放入 `--overlay`（`build_morph.py` 会告警）：光头多视角流程中头发不放 `--baked` 也不放 `--overlay`，直接走引擎原生 3D 球面发冠变形 + 弹簧物理，`--overlay` 仅放独立 `nose` 与五官贴片。
    > 存在 TPS 网格折叠风险（`minJacobianDet <= 0`）时优先加 `--tps-only` 跳过 DIS 残差叠加，并检查 stdout JSON 的 `diagonals` 字段。
-3. （可选，开启打光/景深时）归一化法线与深度图：
+3. （可选，开启打光/景深时）归一化法线与深度图，或**零 AI 贴图一键程序化烘焙**：
    ```bash
+   # 路线 A：已有 AI 生成的法线/深度底图（可追加 --bake-hair-flow 同步生成发丝流向图）
    python "<MorphoGemRoot>/scripts/live2d/build_lighting.py" \
      --character-dir "<charDir>" --normal generated/normal_raw.png \
-     --depth generated/depth_raw.png --focus-box X,Y,W,H --update-rig
+     --depth generated/depth_raw.png --focus-box X,Y,W,H --bake-hair-flow --update-rig
+
+   # 路线 B：无 AI 法线/深度图时，零生图成本基于各层 EDT 高度场 + 色度梯度自动烘焙法线/发丝流向/高光/深度图
+   python "<MorphoGemRoot>/scripts/live2d/build_lighting.py" \
+     --character-dir "<charDir>" --bake-surface --update-rig
    ```
+   > `lighting/hair_flow.png` 由结构张量计算发丝切向并驱动 WebGL2 头发双层各向异性高光；若同时拆出独立高光层 `eye_l_highlight` / `eye_r_highlight`，WebGL2 基础渲染 Pass 会自动启用球面眼球视差与目光滞后（无需开启 2.5D 打光即可生效）。
 4. 打包标准 Cubism 分组 PSD（必填，供 11 项审计校验）与可选 PSD2Live 一键编译 `.moc3`（进 VTube Studio）：
    ```bash
    python "<MorphoGemRoot>/scripts/live2d/pack_cubism_psd.py" --character-dir "<charDir>"
@@ -157,7 +163,7 @@ description: MorphoGem 2.5D/Live2D 角色拆层、骨骼网格绑定、多视角
    ```bash
    python "<MorphoGemRoot>/scripts/live2d/audit_rig.py" --character-dir "<charDir>" --strict --strict-stability --strict-fidelity --json
    ```
-   `--strict-stability` 在 4 类防呆告警（隐式弧度 `rotation`、头发进 `head_morph.overlayLayers`、光流网格雅可比倒置、躯干下手臂子骨骼未同步透视）任一命中时返回非零退出码；`--strict-fidelity` 在遮挡底层前景印痕相关性 `> 0.72` 或无遮挡可见区笔触糊化（`lapRmsRatio < 0.72 && MAE > 1.5`）/ 暗像素膨胀（`> 1.35x` 且净增 `>= 2%`）命中时返回非零退出码。若任一项未通过，按返回 JSON 中该项的 `detail` 与 `references/live2d-16-terms.md` 修复并重新打包/审计。
+   `--strict-stability` 在 4 类防呆告警（隐式弧度 `rotation`、头发进 `head_morph.overlayLayers`、光流网格雅可比倒置、躯干下手臂子骨骼未同步透视）任一命中时返回非零退出码；`--strict-fidelity` 在遮挡底层前景印痕相关性 `> 0.72`、无遮挡可见区笔触糊化（`lapRmsRatio < 0.72 && MAE > 1.5`）/ 暗像素膨胀（`> 1.35x` 且净增 `>= 2%`）、下巴内侧黑边（`jawInnerDarkDelta > 35`）、下巴轮廓抖动（`jawJitterPct > 10%`）或后发盖脸覆盖率不足（`backHairFaceCovPct < 75%`）任一命中时返回非零退出码。若任一项未通过，按返回 JSON 中该项的 `detail` 与 `references/live2d-16-terms.md` 修复并重新打包/审计。
 
 ### Step 4 · 写回 `.mgem` 并执行 CDP 9 宫格动态验收（必过关）
 
@@ -179,7 +185,7 @@ description: MorphoGem 2.5D/Live2D 角色拆层、骨骼网格绑定、多视角
    node "<MorphoGemRoot>/scripts/live2d/qa_render_studio.mjs" \
      --project "<path>" --out "<charDir>/export/qa"
    ```
-   核验返回退出码 `0`、`qa_report.json` 中 `runtimeExceptions` 与 `consoleErrors` 均为 `[]`，并读图复核 `qa_turn_9grid.png`（3×3 极限转头）、`qa_expressions_grid.png`（全快捷表情）、`qa_stress_grid.png`（6 姿态互动压测板：对角转头近景 / 极限眼动 / 转身抬臂双袖入镜）、`qa_exploded_cel.png`（3D 亚克力拆层）与 `qa_live_mesh.png`（轮廓裁剪网格）无穿帮/撕裂/重影。
+   核验返回退出码 `0`、`qa_report.json` 中 `runtimeExceptions` 与 `consoleErrors` 均为 `[]`，并读图复核 `qa_turn_9grid.png`（3×3 极限转头）、`qa_expressions_grid.png`（全快捷表情）、`qa_stress_grid.png`（6 姿态互动压测板：对角转头近景 / 极限眼动 / 转身抬臂双袖入镜）、`qa_exploded_cel.png`（3D 亚克力拆层）、`qa_live_mesh.png`（轮廓裁剪网格）与 `qa_solo_inspection.png`（`#9EABAD` 亮灰 / `#1E2228` 深暗双底 2×/3× 核心层独显拼图，一眼定位杂点/黑边/白边毛刺）无穿帮/撕裂/重影。
 4. **零历史盲审协议（Zero-History Blind Visual Review · 交付前必检）**：
    - 在向用户交付新皮套或重大打光/转头改动前，必须新开一个**零历史、零上下文的全新只读子代理**（不传入对话历史、diff、修改记录、数值分数或“重点看哪里”的暗示，彻底消除自我夸奖与确认偏差）。
    - 仅提供 **2 张无文字标注的干净对比图**（去除 UI 边框、文字标题与前后标签）：

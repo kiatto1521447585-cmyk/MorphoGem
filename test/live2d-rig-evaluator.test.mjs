@@ -12,8 +12,17 @@ import {
 } from '../public/live2d/rig-evaluator.mjs';
 import { HEAD_MORPH_PADDING, MultiViewHeadMorph } from '../public/live2d/head-morph.mjs';
 
-import {WebGL2Live2DRenderer} from '../public/live2d/renderer-webgl2.mjs';
-import {summarizeMeshInversions, runRegressionCases} from '../scripts/live2d/qa_render_studio.mjs';
+import {
+  WebGL2Live2DRenderer,
+  classifyEyeParallaxRole,
+  computeEyeParallaxOffsets,
+  stepCatchlightLag,
+} from '../public/live2d/renderer-webgl2.mjs';
+import {
+  summarizeMeshInversions,
+  runRegressionCases,
+  selectSoloInspectionTargets,
+} from '../scripts/live2d/qa_render_studio.mjs';
 
 const DEG = Math.PI / 180;
 
@@ -442,4 +451,75 @@ test('viewport HTML writes contain only constant markup or empty strings', async
     return '';
   }).replace(/\.innerHTML = '';/g, '');
   assert.doesNotMatch(stripped, /\.(innerHTML|outerHTML|insertAdjacentHTML)\b/);
+});
+
+test('spherical eye parallax & decoupled catchlight lag separate cornea from iris safely', () => {
+  assert.equal(classifyEyeParallaxRole('eye_l_highlight'), 'highlight');
+  assert.equal(classifyEyeParallaxRole('eye_r_catchlight'), 'highlight');
+  assert.equal(classifyEyeParallaxRole('highlight_r'), 'highlight');
+  assert.equal(classifyEyeParallaxRole('eye_l_iris'), 'iris');
+  assert.equal(classifyEyeParallaxRole('iris_r'), 'iris');
+  assert.equal(classifyEyeParallaxRole('face_base'), null);
+
+  // Live exponential lag trails behind a sudden right glance, then converges
+  const init = stepCatchlightLag(null, 0, 0, 0, {deterministic: false});
+  assert.equal(init.x, 0);
+  const step1 = stepCatchlightLag(init, 1.0, 0.5, 0.033, {tau: 0.085, deterministic: false});
+  assert.ok(step1.x > 0 && step1.x < 0.6, `expected damped lag x in (0, 0.6), got ${step1.x}`);
+  assert.ok(step1.y > 0 && step1.y < 0.3, `expected damped lag y in (0, 0.3), got ${step1.y}`);
+  const stepLate = stepCatchlightLag(step1, 1.0, 0.5, 0.25, {tau: 0.085, deterministic: false});
+  assert.ok(stepLate.x > step1.x && stepLate.x <= 1.0);
+
+  // Deterministic mode produces consistent reproducible slight trail regardless of prior state
+  const detA = stepCatchlightLag({x: -0.9, y: -0.9, initialized: true}, 0.9, 0, 0, {deterministic: true});
+  const detB = stepCatchlightLag({x: 0.9, y: 0.9, initialized: true}, 0.9, 0, 0, {deterministic: true});
+  assert.deepEqual(detA, detB);
+  assert.ok(detA.x < 0.9 && detA.x > 0.5);
+
+  // Head turn viewer-right (+24 deg): anterior catchlight shifts +dx while recessed iris shifts -dx
+  const hiTurn = computeEyeParallaxOffsets('highlight', {angleX: 24, angleY: 0, eyeX: 0, eyeY: 0, lagX: 0, lagY: 0, spanX: 80, spanY: 60});
+  const irisTurn = computeEyeParallaxOffsets('iris', {angleX: 24, angleY: 0, eyeX: 0, eyeY: 0, lagX: 0, lagY: 0, spanX: 80, spanY: 60});
+  assert.ok(hiTurn.dx > 2.5, `expected anterior highlight +dx, got ${hiTurn.dx}`);
+  assert.ok(irisTurn.dx < -0.5, `expected recessed iris -dx, got ${irisTurn.dx}`);
+  assert.ok(hiTurn.scaleX > 0.8 && hiTurn.scaleY > 0.8);
+  assert.ok(irisTurn.scaleX > 0.8 && irisTurn.scaleY > 0.8);
+
+  // Sudden right gaze jump (eyeX=1 while lagX=0): catchlight trails left (-dx)
+  const hiLag = computeEyeParallaxOffsets('highlight', {angleX: 0, angleY: 0, eyeX: 1, eyeY: 0, lagX: 0, lagY: 0, spanX: 80, spanY: 60});
+  assert.ok(hiLag.dx < -2.0, `expected trailing highlight -dx on right gaze jump, got ${hiLag.dx}`);
+
+  // Disabled returns exact identity
+  assert.deepEqual(
+    computeEyeParallaxOffsets('highlight', {angleX: 30, eyeX: 1, lagX: 0, enabled: false}),
+    {dx: 0, dy: 0, scaleX: 1, scaleY: 1}
+  );
+});
+
+test('offscreen export preserves live eye catchlight lag state', () => {
+  const {renderer} = mockScene();
+  renderer.resetEyeLag(0.42, -0.31);
+  renderer._renderExportFrame({ParamEyeBallX: -1, ParamEyeBallY: 1}, {forceStageMode: true});
+  assert.equal(renderer._eyeLag.x, 0.42);
+  assert.equal(renderer._eyeLag.y, -0.31);
+});
+
+test('selectSoloInspectionTargets picks core layers, adds 3x jaw close-up, and skips resting-hidden layers', () => {
+  const targets = selectSoloInspectionTargets({
+    canvas: {width: 1024, height: 1024},
+    layers: [
+      {id: 'hair_back', bbox: {x: 200, y: 80, width: 600, height: 700}, defaultVisible: true, defaultOpacity: 1},
+      {id: 'face_base', bbox: {x: 340, y: 180, width: 340, height: 340}, defaultVisible: true, defaultOpacity: 1},
+      {id: 'eye_l_iris', bbox: {x: 410, y: 310, width: 64, height: 64}, defaultVisible: true, defaultOpacity: 1},
+      {id: 'mouth_open', bbox: {x: 470, y: 420, width: 84, height: 60}, defaultVisible: true, defaultOpacity: 0},
+      {id: 'mouth_closed', bbox: {x: 470, y: 430, width: 84, height: 30}, defaultVisible: true, defaultOpacity: 1},
+      {id: 'hair_front', bbox: {x: 300, y: 120, width: 420, height: 360}, defaultVisible: true, defaultOpacity: 1},
+    ],
+  });
+  assert.equal(targets.length, 6);
+  assert.deepEqual(
+    targets.map(t => t.layerId),
+    ['face_base', 'face_base', 'hair_back', 'hair_front', 'eye_l_iris', 'mouth_closed']
+  );
+  assert.match(targets[1].label, /jaw/i);
+  assert.ok(targets[1].zoom >= 2.8);
 });
