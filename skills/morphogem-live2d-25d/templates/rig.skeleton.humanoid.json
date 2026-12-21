@@ -65,7 +65,7 @@
     { "id": "torso", "cubismId": "ArtMeshTorso", "name": "Torso", "group": "Body", "src": "layers/torso.png",
       "zIndex": 50, "depth": 0.0, "bbox": { "x": 520, "y": 640, "width": 500, "height": 600 }, "pivot": { "x": 768, "y": 1120 },
       "boneId": "torso", "meshGrid": [10, 12], "defaultVisible": true,
-      "bindings": [ { "param": "ParamBreath", "property": "breatheExpand", "inputRange": [0, 1], "outputRange": [0, 1], "easing": "smooth" } ] },
+      "bindings": [ { "param": "ParamBreath", "property": "breatheExpand", "inputRange": [0, 1], "outputRange": [0, 0.04], "easing": "smooth" } ] },
     { "id": "neck", "cubismId": "ArtMeshNeck", "name": "Neck", "group": "Body", "src": "layers/neck.png",
       "zIndex": 60, "depth": 0.05, "bbox": { "x": 690, "y": 560, "width": 160, "height": 160 }, "pivot": { "x": 768, "y": 640 },
       "boneId": "neck", "meshGrid": [4, 4], "defaultVisible": true, "bindings": [] },
@@ -75,13 +75,25 @@
     { "id": "eye_l_white", "cubismId": "ArtMeshEyeLWhite", "name": "Eye L White", "group": "Eyes_L", "src": "layers/eye_l_white.png",
       "zIndex": 80, "depth": 0.45, "bbox": { "x": 800, "y": 400, "width": 90, "height": 60 }, "pivot": { "x": 845, "y": 430 },
       "boneId": "head", "meshGrid": [6, 4], "defaultVisible": true,
-      "bindings": [ { "param": "ParamEyeLOpen", "property": "squashY", "inputRange": [0, 1], "outputRange": [0.9, 0] } ] },
+      "bindings": [
+        { "param": "ParamEyeLOpen", "property": "squashY", "inputRange": [0, 1], "outputRange": [0.9, 0] },
+        { "param": "ParamEyeLOpen", "property": "opacity", "inputRange": [0, 0.14], "outputRange": [0, 1] }
+      ] },
     { "id": "eye_l_iris", "cubismId": "ArtMeshEyeLIris", "name": "Eye L Iris", "group": "Eyes_L", "src": "layers/eye_l_iris.png",
       "zIndex": 90, "depth": 0.48, "bbox": { "x": 820, "y": 405, "width": 50, "height": 50 }, "pivot": { "x": 845, "y": 430 },
       "boneId": "head", "clipTo": "eye_l_white", "meshGrid": [4, 4], "defaultVisible": true,
       "bindings": [
         { "param": "ParamEyeBallX", "property": "tx", "inputRange": [-1, 1], "outputRange": [-12, 12] },
-        { "param": "ParamEyeBallY", "property": "ty", "inputRange": [-1, 1], "outputRange": [8, -8] }
+        { "param": "ParamEyeBallY", "property": "ty", "inputRange": [-1, 1], "outputRange": [8, -8] },
+        { "param": "ParamEyeLOpen", "property": "opacity", "inputRange": [0, 0.14], "outputRange": [0, 1] }
+      ] },
+    { "id": "eye_l_highlight", "cubismId": "ArtMeshEyeLHighlight", "name": "Eye L Highlight", "group": "Eyes_L", "src": "layers/eye_l_highlight.png",
+      "zIndex": 95, "depth": 0.49, "bbox": { "x": 832, "y": 412, "width": 16, "height": 16 }, "pivot": { "x": 840, "y": 420 },
+      "boneId": "head", "clipTo": "eye_l_white", "meshGrid": [3, 3], "defaultVisible": true,
+      "bindings": [
+        { "param": "ParamEyeBallX", "property": "tx", "inputRange": [-1, 1], "outputRange": [-12, 12], "easing": "easeOut" },
+        { "param": "ParamEyeBallY", "property": "ty", "inputRange": [-1, 1], "outputRange": [8, -8], "easing": "easeOut" },
+        { "param": "ParamEyeLOpen", "property": "opacity", "inputRange": [0, 0.14], "outputRange": [0, 1] }
       ] },
     { "id": "eye_l_lash", "cubismId": "ArtMeshEyeLLash", "name": "Eye L Upper Lash", "group": "Eyes_L", "src": "layers/eye_l_lash.png",
       "zIndex": 100, "depth": 0.5, "bbox": { "x": 795, "y": 390, "width": 100, "height": 40 }, "pivot": { "x": 845, "y": 450 },
@@ -97,13 +109,25 @@
     { "id": "eye_r_white", "cubismId": "ArtMeshEyeRWhite", "name": "Eye R White", "group": "Eyes_R", "src": "layers/eye_r_white.png",
       "zIndex": 80, "depth": 0.45, "bbox": { "x": 646, "y": 400, "width": 90, "height": 60 }, "pivot": { "x": 691, "y": 430 },
       "boneId": "head", "meshGrid": [6, 4], "defaultVisible": true,
-      "bindings": [ { "param": "ParamEyeROpen", "property": "squashY", "inputRange": [0, 1], "outputRange": [0.9, 0] } ] },
+      "bindings": [
+        { "param": "ParamEyeROpen", "property": "squashY", "inputRange": [0, 1], "outputRange": [0.9, 0] },
+        { "param": "ParamEyeROpen", "property": "opacity", "inputRange": [0, 0.14], "outputRange": [0, 1] }
+      ] },
     { "id": "eye_r_iris", "cubismId": "ArtMeshEyeRIris", "name": "Eye R Iris", "group": "Eyes_R", "src": "layers/eye_r_iris.png",
       "zIndex": 90, "depth": 0.48, "bbox": { "x": 666, "y": 405, "width": 50, "height": 50 }, "pivot": { "x": 691, "y": 430 },
       "boneId": "head", "clipTo": "eye_r_white", "meshGrid": [4, 4], "defaultVisible": true,
       "bindings": [
         { "param": "ParamEyeBallX", "property": "tx", "inputRange": [-1, 1], "outputRange": [-12, 12] },
-        { "param": "ParamEyeBallY", "property": "ty", "inputRange": [-1, 1], "outputRange": [8, -8] }
+        { "param": "ParamEyeBallY", "property": "ty", "inputRange": [-1, 1], "outputRange": [8, -8] },
+        { "param": "ParamEyeROpen", "property": "opacity", "inputRange": [0, 0.14], "outputRange": [0, 1] }
+      ] },
+    { "id": "eye_r_highlight", "cubismId": "ArtMeshEyeRHighlight", "name": "Eye R Highlight", "group": "Eyes_R", "src": "layers/eye_r_highlight.png",
+      "zIndex": 95, "depth": 0.49, "bbox": { "x": 678, "y": 412, "width": 16, "height": 16 }, "pivot": { "x": 686, "y": 420 },
+      "boneId": "head", "clipTo": "eye_r_white", "meshGrid": [3, 3], "defaultVisible": true,
+      "bindings": [
+        { "param": "ParamEyeBallX", "property": "tx", "inputRange": [-1, 1], "outputRange": [-12, 12], "easing": "easeOut" },
+        { "param": "ParamEyeBallY", "property": "ty", "inputRange": [-1, 1], "outputRange": [8, -8], "easing": "easeOut" },
+        { "param": "ParamEyeROpen", "property": "opacity", "inputRange": [0, 0.14], "outputRange": [0, 1] }
       ] },
     { "id": "eye_r_lash", "cubismId": "ArtMeshEyeRLash", "name": "Eye R Upper Lash", "group": "Eyes_R", "src": "layers/eye_r_lash.png",
       "zIndex": 100, "depth": 0.5, "bbox": { "x": 641, "y": 390, "width": 100, "height": 40 }, "pivot": { "x": 691, "y": 450 },

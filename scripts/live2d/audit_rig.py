@@ -721,6 +721,136 @@ def build_stability_diagnostics(char_dir: Path, rig: dict) -> dict:
             })
 
     has_blocking = any(w["severity"] == "blocking" for w in warnings)
+
+    # ---- 5. breatheExpandOvershoot ----
+    breathe_hits: list[dict] = []
+    for owner_type, owners in (("bone", all_bones), ("layer", all_layers)):
+        for owner in owners:
+            bindings = owner.get("bindings")
+            if not isinstance(bindings, list):
+                continue
+            for bd in bindings:
+                if not isinstance(bd, dict) or bd.get("property") != "breatheExpand":
+                    continue
+                out = bd.get("outputRange")
+                if not (isinstance(out, (list, tuple)) and len(out) == 2):
+                    continue
+                try:
+                    o0, o1 = float(out[0]), float(out[1])
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if not (np.isfinite(o0) and np.isfinite(o1)):
+                    continue
+                mag = max(abs(o0), abs(o1))
+                if mag > 0.25:
+                    hit = {
+                        "ownerType": owner_type,
+                        "ownerId": owner["id"],
+                        "param": str(bd.get("param", "")),
+                        "outputRange": [o0, o1],
+                        "magnitude": round(mag, 4),
+                    }
+                    breathe_hits.append(hit)
+                    warnings.append({
+                        "rule": "breatheExpandOvershoot",
+                        "severity": "warning",
+                        "subject": f"{owner_type}:{owner['id']}",
+                        "detail": (
+                            f"breatheExpand binding {hit['param']} outputRange={list(out)} has magnitude {mag:.3f} > 0.25; "
+                            "the engine multiplies breatheExpand internally by ~1.4, so [0, 1] balloons the torso like a "
+                            "balloon on inhale. Use a subtle range such as [0, 0.02] ~ [0, 0.06] (template default [0, 0.04])."
+                        ),
+                    })
+
+    # ---- 6. closedEyeLeak ----
+    def _clamp01(v: float) -> float:
+        return 0.0 if v < 0.0 else (1.0 if v > 1.0 else v)
+
+    def _eval_binding_range(bd: dict, x: float) -> float | None:
+        inp = bd.get("inputRange")
+        out = bd.get("outputRange")
+        if not (isinstance(inp, (list, tuple)) and len(inp) == 2 and isinstance(out, (list, tuple)) and len(out) == 2):
+            return None
+        try:
+            i0, i1 = float(inp[0]), float(inp[1])
+            o0, o1 = float(out[0]), float(out[1])
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not all(np.isfinite(v) for v in (i0, i1, o0, o1)):
+            return None
+        if abs(i1 - i0) < 1e-9:
+            return None
+        t = (float(x) - i0) / (i1 - i0)
+        t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+        return o0 + (o1 - o0) * t
+
+    def _opacity_at_closed(layer: dict, eye_side: str, open_param: str) -> float:
+        bindings = layer.get("bindings")
+        result = None
+        has_opacity_binding = False
+        if isinstance(bindings, list):
+            for bd in bindings:
+                if not isinstance(bd, dict) or bd.get("property") != "opacity":
+                    continue
+                if bd.get("param") != open_param:
+                    continue
+                val = _eval_binding_range(bd, 0.0)
+                if val is None:
+                    continue
+                has_opacity_binding = True
+                v = _clamp01(val)
+                result = v if result is None else (result * v)
+        if not has_opacity_binding:
+            dflt = layer.get("defaultOpacity", 1.0)
+            if isinstance(dflt, bool) or not isinstance(dflt, (int, float, np.integer, np.floating)):
+                dflt = 1.0
+            try:
+                dval = float(dflt)
+            except (TypeError, ValueError, OverflowError):
+                dval = 1.0
+            if not np.isfinite(dval):
+                dval = 1.0
+            return _clamp01(dval)
+        return result if result is not None else 1.0
+
+    closed_leaks: list[dict] = []
+    layer_ids = {l["id"] for l in all_layers}
+    for side, closed_candidates, visible_re, open_param in (
+        ("l", ("eye_l_closed", "eye_closed_l"), re.compile(r"^(?:eye_l_white|eye_white_l|eye_l_iris|iris_l|eye_l_highlight|highlight_l)$", re.IGNORECASE), "ParamEyeLOpen"),
+        ("r", ("eye_r_closed", "eye_closed_r"), re.compile(r"^(?:eye_r_white|eye_white_r|eye_r_iris|iris_r|eye_r_highlight|highlight_r)$", re.IGNORECASE), "ParamEyeROpen"),
+    ):
+        if not any(cid in layer_ids for cid in closed_candidates):
+            continue
+        for layer in all_layers:
+            lid = layer["id"]
+            if not visible_re.match(lid):
+                continue
+            if layer.get("defaultVisible") is False:
+                continue
+            op = _opacity_at_closed(layer, side, open_param)
+            if op >= 0.5:
+                closed_leaks.append({
+                    "side": side,
+                    "layerId": lid,
+                    "param": open_param,
+                    "opacityAtClosed": round(float(op), 4),
+                    "threshold": 0.5,
+                })
+                warnings.append({
+                    "rule": "closedEyeLeak",
+                    "severity": "warning",
+                    "subject": f"layer:{lid}",
+                    "detail": (
+                        f"dedicated closed-eye layer exists for eye '{side}' but '{lid}' stays at opacity "
+                        f"{op:.2f} >= 0.5 when {open_param}=0 (no opacity fade binding); a thin sliver of "
+                        f"sclera/iris/highlight will leak above the closed lash. Add "
+                        f'{{"param": "{open_param}", "property": "opacity", "inputRange": [0, 0.14], '
+                        '"outputRange": [0, 1]} to this layer (and clip/squash to match the lash).'
+                    ),
+                })
+
+    if any(w["rule"] == "breatheExpandOvershoot" or w["rule"] == "closedEyeLeak" for w in warnings):
+        has_blocking = any(w["severity"] == "blocking" for w in warnings)
     return {
         "warningCount": len(warnings),
         "hasBlockingIssue": has_blocking,
@@ -749,6 +879,16 @@ def build_stability_diagnostics(char_dir: Path, rig: dict) -> dict:
             "ok": not cps_issues,
             "count": len(cps_issues),
             "issues": cps_issues,
+        },
+        "breatheExpandOvershoot": {
+            "ok": not breathe_hits,
+            "count": len(breathe_hits),
+            "hits": breathe_hits,
+        },
+        "closedEyeLeak": {
+            "ok": not closed_leaks,
+            "count": len(closed_leaks),
+            "leaks": closed_leaks,
         },
     }
 

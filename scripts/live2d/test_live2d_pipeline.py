@@ -2134,7 +2134,8 @@ def test_package3_stability_and_guards() -> dict:
     return {
         "imagingTools": ["norm_conv_skin_fill", "extract_dark_stroke_alpha", "clean_trapped_white_slits"],
         "stabilityRules": [
-            "rotationUnitAmbiguity", "headMorphOverlayHair", "headMorphJacobian", "childPerspectiveSync"
+            "rotationUnitAmbiguity", "headMorphOverlayHair", "headMorphJacobian", "childPerspectiveSync",
+            "breatheExpandOvershoot", "closedEyeLeak",
         ],
         "strictStability": True,
     }
@@ -2847,10 +2848,395 @@ def main() -> int:
         "package3StabilityAndGuards": test_package3_stability_and_guards(),
         "sTierFidelityTools": test_s_tier_fidelity_tools(),
         "aTierBakeJawBackHair": test_a_tier_bake_jaw_backhair_tools(),
+        "v3JointCavityOnlyStability": test_v3_joint_cavity_only_stability(),
     }
     print("\nALL TESTS PASSED:")
     print(json.dumps(results, indent=2, ensure_ascii=False))
     return 0
+
+
+def test_v3_joint_cavity_only_stability() -> dict:
+    """v3: jointSeam anti-dark-band, --only safe rig update, cavityRois/MaxArea, template + 2 new stability rules."""
+    print("[11/11] Testing jointSeam anti-dark-band, --only safe update-rig, cavity ROIs & new stability rules ...")
+    import audit_rig  # noqa: E402
+
+    # ================= 1. joint seam anti-dark-band (flat cut + ballJoint arc) =================
+    def _run_joint_plan(td: Path, *, ball: bool, with_joint: bool) -> tuple[np.ndarray, np.ndarray]:
+        td.mkdir(parents=True, exist_ok=True)
+        w = h = 200
+        rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        rgba[20:180, 60:140, :3] = (180, 140, 110)
+        rgba[20:180, 60:140, 3] = 255
+        Image.fromarray(rgba, "RGBA").save(str(td / "base.png"), format="PNG")
+        upper_mask: dict = {"type": "rect", "x": 60, "y": 20, "w": 80, "h": 90, "feather": 3.0}
+        lower_mask: dict = {"type": "rect", "x": 60, "y": 110, "w": 80, "h": 70, "feather": 3.0}
+        if ball:
+            lower_mask = {
+                "type": "union",
+                "items": [lower_mask, {"type": "ellipse", "cx": 100, "cy": 110, "rx": 24, "ry": 24}],
+            }
+        upper: dict = {"id": "arm_l_upper", "source": "base", "mask": upper_mask, "decontaminate": False}
+        lower: dict = {"id": "arm_l_lower", "source": "base", "mask": lower_mask, "decontaminate": False}
+        if with_joint:
+            bj = {"center": [100, 110], "radius": 26} if ball else None
+            upper["jointSeam"] = {
+                "role": "over", "against": ["layer:arm_l_lower"], "feather": 8.0,
+                **({"ballJoint": bj} if bj else {}),
+            }
+            lower["jointSeam"] = {
+                "role": "under", "into": ["layer:arm_l_upper"], "px": 18.0,
+                **({"ballJoint": bj} if bj else {}),
+            }
+        plan = {
+            "bgThreshold": 244,
+            "sources": {"base": "base.png"},
+            "defaults": {"pad": 0, "decontaminate": False, "feather": 0.0},
+            "layers": [upper, lower],
+        }
+        (td / "cut_plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        rc, out, _ = run_cli(
+            LIVE2D_DIR / "slice_layers.py",
+            ["--character-dir", str(td), "--plan", str(td / "cut_plan.json")],
+        )
+        rep = json.loads(out)
+        assert rc == 0 and rep["ok"] is True, out
+        by_id = {r["id"]: r for r in rep["layers"]}
+        if with_joint:
+            assert by_id["arm_l_upper"].get("jointSeamRole") == "over"
+            assert by_id["arm_l_lower"].get("jointSeamRole") == "under"
+            assert by_id["arm_l_lower"].get("jointSeamPx") == 18.0
+
+        def _canvas(lid: str) -> np.ndarray:
+            im = np.asarray(Image.open(td / "layers" / f"{lid}.png").convert("RGBA"), dtype=np.uint8)
+            b = by_id[lid]["bbox"]
+            full = np.zeros((h, w, 4), dtype=np.uint8)
+            x0, y0 = max(0, b["x"]), max(0, b["y"])
+            x1, y1 = min(w, b["x"] + b["width"]), min(h, b["y"] + b["height"])
+            full[y0:y1, x0:x1] = im[y0 - b["y"] : y1 - b["y"], x0 - b["x"] : x1 - b["x"]]
+            return full
+
+        upper_c, lower_c = _canvas("arm_l_upper"), _canvas("arm_l_lower")
+        a_over = upper_c[:, :, 3].astype(np.float32) / 255.0
+        a_under = lower_c[:, :, 3].astype(np.float32) / 255.0
+        comp = a_over + a_under * (1.0 - a_over)
+        return np.round(comp * 255.0).astype(np.int32), upper_c[:, :, 3].copy()
+
+    with tempfile.TemporaryDirectory(prefix="mgem_v3_joint_") as td:
+        tp = Path(td)
+        base_comp, _ = _run_joint_plan(tp / "softbase", ball=False, with_joint=False)
+        # Double-sided soft feather leaks background (~191/255) along the seam midline.
+        seam_base = base_comp[104:116, 72:128]
+        assert int(seam_base.min()) < 230, f"double-soft baseline should leak, min={int(seam_base.min())}"
+
+        for ball in (False, True):
+            comp, up_alpha = _run_joint_plan(tp / f"joint_{ball}", ball=ball, with_joint=True)
+            if not ball:
+                band = comp[94:124, 72:128]
+            else:
+                # Inside the ball joint (r=26 around 100,110) the seam band must be fully opaque.
+                yy, xx = np.mgrid[0:200, 0:200]
+                inside = (xx - 100) ** 2 + (yy - 110) ** 2 <= 24 ** 2
+                band = comp[inside]
+            assert int(band.min()) >= 254, f"jointSeam ball={ball} overlap band min alpha={int(band.min())} < 254"
+            # Over layer got one-sided fade near the seam but stays opaque further up.
+            assert int(up_alpha[40, 100]) == 255, "upper layer far from seam must stay opaque"
+            # Outer silhouette never bloated outside the union of soft masks.
+            assert int(comp[10:16, 72:128].max()) == 0 and int(comp[184:190, 72:128].max()) == 0
+            assert int(comp[20:180, 50:56].max()) == 0 and int(comp[20:180, 144:150].max()) == 0
+
+        # Invalid jointSeam configs raise clean PlanErrors (non-zero exit, no traceback).
+        bad_dir = tp / "bad_joint"
+        bad_dir.mkdir()
+        rgba = np.zeros((32, 32, 4), dtype=np.uint8)
+        rgba[:, :, 3] = 255
+        Image.fromarray(rgba, "RGBA").save(str(bad_dir / "base.png"), format="PNG")
+        for bad_joint in (
+            {"role": "sideways", "against": ["layer:b"]},
+            {"role": "under", "into": ["layer:a"], "px": 5},
+            {"role": "under", "into": ["layer:b"], "px": -3},
+            {"role": "under", "into": ["layer:b"], "ballJoint": {"center": [1, 1], "radius": 0}},
+            {"role": "under", "into": []},
+        ):
+            bp = {
+                "sources": {"base": "base.png"},
+                "defaults": {"pad": 0, "decontaminate": False},
+                "layers": [
+                    {"id": "a", "source": "base", "jointSeam": bad_joint},
+                    {"id": "b", "source": "base", "mask": {"type": "rect", "x": 0, "y": 0, "w": 10, "h": 10}},
+                ],
+            }
+            bj_path = bad_dir / "plan.json"
+            bj_path.write_text(json.dumps(bp), encoding="utf-8")
+            rc_b, out_b, err_b = run_cli(
+                LIVE2D_DIR / "slice_layers.py",
+                ["--character-dir", str(bad_dir), "--plan", str(bj_path)],
+                expect_ok=False,
+            )
+            assert rc_b == 1 and "Traceback" not in err_b, f"bad jointSeam not handled: {bad_joint} -> {out_b} {err_b}"
+            assert json.loads(out_b)["ok"] is False
+
+    # ================= 2. --only <subset> --update-rig must not overwrite untouched layers =================
+    with tempfile.TemporaryDirectory(prefix="mgem_v3_only_") as td:
+        d = Path(td)
+        img = np.zeros((120, 160, 3), dtype=np.uint8)
+        img[:, :] = (255, 255, 255)
+        img[20:70, 20:70] = (90, 120, 200)
+        img[20:70, 90:140] = (200, 120, 90)
+        img[75:110, 20:70] = (120, 200, 120)
+        Image.fromarray(img, "RGB").save(str(d / "base.png"), format="PNG")
+        plan = {
+            "sources": {"base": "base.png"},
+            "defaults": {"pad": 2, "decontaminate": True},
+            "layers": [
+                {"id": "eyelid_skin_l", "source": "base", "mask": {"type": "rect", "x": 20, "y": 20, "w": 50, "h": 50}},
+                {"id": "leg_r", "source": "base", "mask": {"type": "rect", "x": 90, "y": 20, "w": 50, "h": 50}},
+                {"id": "leg_l", "source": "base", "mask": {"type": "rect", "x": 20, "y": 75, "w": 50, "h": 35}},
+            ],
+        }
+        (d / "cut_plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        rig = {
+            "characterId": "only-test", "canvas": {"width": 160, "height": 120},
+            "layers": [
+                {"id": "eyelid_skin_l", "src": "layers/eyelid_skin_l.png", "zIndex": 1, "bbox": {"x": 0, "y": 0, "width": 1, "height": 1}},
+                {"id": "leg_r", "src": "layers/leg_r.png", "zIndex": 2, "bbox": {"x": 0, "y": 0, "width": 1, "height": 1}},
+                {"id": "leg_l", "src": "layers/leg_l.png", "zIndex": 3, "bbox": {"x": 0, "y": 0, "width": 1, "height": 1}},
+            ],
+        }
+        (d / "rig.json").write_text(json.dumps(rig), encoding="utf-8")
+        run_cli(LIVE2D_DIR / "slice_layers.py", ["--character-dir", str(d), "--plan", str(d / "cut_plan.json"), "--update-rig"])
+        rig_full = json.loads((d / "rig.json").read_text(encoding="utf-8"))
+        old_leg_l = next(l for l in rig_full["layers"] if l["id"] == "leg_l")["bbox"]
+        assert old_leg_l["height"] == 39, old_leg_l
+        # Simulate external manual resize of an untouched layer.
+        manual_eyelid = {"x": 15, "y": 12, "width": 60, "height": 77}
+        manual_leg_r = {"x": 92, "y": 18, "width": 51, "height": 52}
+        for l in rig_full["layers"]:
+            if l["id"] == "eyelid_skin_l":
+                l["bbox"] = dict(manual_eyelid)
+            if l["id"] == "leg_r":
+                l["bbox"] = dict(manual_leg_r)
+        (d / "rig.json").write_text(json.dumps(rig_full), encoding="utf-8")
+        # Grow leg_l rect in the plan so its bbox genuinely changes on re-slice.
+        plan["layers"][2]["mask"] = {"type": "rect", "x": 20, "y": 75, "w": 50, "h": 40}
+        (d / "cut_plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        rc_o, out_o, _ = run_cli(
+            LIVE2D_DIR / "slice_layers.py",
+            ["--character-dir", str(d), "--plan", str(d / "cut_plan.json"), "--only", "leg_l", "--update-rig"],
+        )
+        rep_o = json.loads(out_o)
+        assert rep_o["rigUpdated"] == ["leg_l"], rep_o["rigUpdated"]
+        rig_after = {l["id"]: l for l in json.loads((d / "rig.json").read_text(encoding="utf-8"))["layers"]}
+        leg_l_rep = next(r for r in rep_o["layers"] if r["id"] == "leg_l")
+        assert rig_after["leg_l"]["bbox"] == leg_l_rep["bbox"], rig_after["leg_l"]["bbox"]
+        assert rig_after["leg_l"]["bbox"]["height"] != old_leg_l["height"], "leg_l should be re-sliced with a new bbox"
+        assert rig_after["eyelid_skin_l"]["bbox"] == manual_eyelid, rig_after["eyelid_skin_l"]["bbox"]
+        assert rig_after["leg_r"]["bbox"] == manual_leg_r, rig_after["leg_r"]["bbox"]
+
+    # ================= 3. cavityRois + cavityMaxArea =================
+    with tempfile.TemporaryDirectory(prefix="mgem_v3_cavity_") as td:
+        d = Path(td)
+        img = np.zeros((120, 160, 4), dtype=np.uint8)
+        img[:, :, :3] = (110, 80, 95)
+        img[:, :, 3] = 255
+        img[20:32, 20:32, :3] = 255          # bow interior: small, inside ROI -> must be punched
+        img[20:50, 40:70, :3] = 255          # large white patch inside ROI -> skipped by maxArea
+        img[20:60, 100:150, :3] = 255        # white stripe sock outside ROI -> untouched
+        img[80:110, 20:70, :3] = 255         # white pom-pom outside ROI -> untouched
+        Image.fromarray(img, "RGBA").save(str(d / "base.png"), format="PNG")
+        plan = {
+            "sources": {"base": "base.png"},
+            "layers": [
+                {
+                    "id": "bow_tight",
+                    "source": "base",
+                    "useSourceAlpha": True,
+                    "punchCavities": True,
+                    "cavityMinArea": 16,
+                    "cavityRois": [[10, 10, 80, 60]],
+                    "cavityMaxArea": 400,
+                    "feather": 0.0,
+                }
+            ],
+        }
+        (d / "cut_plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        rc_c, out_c, _ = run_cli(LIVE2D_DIR / "slice_layers.py", ["--character-dir", str(d), "--plan", str(d / "cut_plan.json")])
+        rep_c = json.loads(out_c)
+        assert rep_c["layers"][0]["cavitiesPunched"] == 1, rep_c
+        b = rep_c["layers"][0]["bbox"]
+        cropped = np.asarray(Image.open(d / "layers" / "bow_tight.png").convert("RGBA"), dtype=np.uint8)
+        full = np.zeros((120, 160, 4), dtype=np.uint8)
+        sx0, sy0 = max(0, b["x"]), max(0, b["y"])
+        sx1, sy1 = min(160, b["x"] + b["width"]), min(120, b["y"] + b["height"])
+        full[sy0:sy1, sx0:sx1] = cropped[sy0 - b["y"] : sy1 - b["y"], sx0 - b["x"] : sx1 - b["x"]]
+        assert int(full[26, 26, 3]) == 0, f"bow cavity should be transparent, alpha={full[26, 26, 3]}"
+        assert int(full[35, 55, 3]) == 255, "large white patch inside ROI must survive cavityMaxArea"
+        assert int(full[40, 120, 3]) == 255, "white stripe outside ROI must stay opaque"
+        assert int(full[95, 45, 3]) == 255, "white pom-pom outside ROI must stay opaque"
+
+        # Invalid cavity configurations raise PlanError cleanly.
+        for bad_fields in (
+            {"cavityRois": [[30, 10, 10, 20]]},
+            {"cavityRois": [["a", 0, 10, 10]]},
+            {"cavityRois": []},
+            {"cavityRois": "10,10,20,20"},
+            {"cavityMaxArea": 0},
+            {"cavityMaxArea": -5},
+            {"cavityMaxArea": True},
+        ):
+            bp = {"sources": {"base": "base.png"}, "layers": [{"id": "x", "source": "base", "punchCavities": True, **bad_fields}]}
+            (d / "bad.json").write_text(json.dumps(bp), encoding="utf-8")
+            rc_b, out_b, err_b = run_cli(
+                LIVE2D_DIR / "slice_layers.py",
+                ["--character-dir", str(d), "--plan", str(d / "bad.json")],
+                expect_ok=False,
+            )
+            assert rc_b == 1 and "Traceback" not in err_b and json.loads(out_b)["ok"] is False, f"{bad_fields}: {out_b} {err_b}"
+
+    # ================= 4. template defaults + 2 new stability rules =================
+    tpl_path = REPO_ROOT / "skills" / "morphogem-live2d-25d" / "templates" / "rig.skeleton.humanoid.json"
+    tpl = json.loads(tpl_path.read_text(encoding="utf-8"))
+    torso_layer = next(l for l in tpl["layers"] if l["id"] == "torso")
+    be = [bd for bd in torso_layer["bindings"] if bd.get("property") == "breatheExpand"]
+    assert be and max(abs(v) for v in be[0]["outputRange"]) <= 0.06, be
+    by_lid = {l["id"]: l for l in tpl["layers"]}
+    for side, op in (("l", "ParamEyeLOpen"), ("r", "ParamEyeROpen")):
+        for stem in ("white", "iris", "highlight"):
+            lid = f"eye_{side}_{stem}"
+            assert lid in by_lid, f"template missing {lid}"
+            op_bind = [
+                bd for bd in by_lid[lid].get("bindings", [])
+                if bd.get("property") == "opacity" and bd.get("param") == op
+            ]
+            assert op_bind, f"{lid} missing {op} opacity fade"
+            assert op_bind[0]["outputRange"] == [0, 1] and op_bind[0]["inputRange"][0] == 0
+            assert op_bind[0]["inputRange"][1] <= 0.2, op_bind[0]
+
+    sd_tpl = audit_rig.build_stability_diagnostics(Path("."), tpl)
+    assert sd_tpl["breatheExpandOvershoot"]["ok"] is True and sd_tpl["closedEyeLeak"]["ok"] is True, sd_tpl["warnings"]
+
+    # Edge hardening: reversed inputRange, defaultOpacity, None/non-numeric fields never crash.
+    edge_rig = {
+        "layers": [
+            {"id": "eye_l_closed", "bindings": [{"param": "ParamEyeLOpen", "property": "opacity", "inputRange": [0.1, 0], "outputRange": [0, 1]}]},
+            {"id": "eye_l_white", "defaultOpacity": 0.0, "bindings": []},
+            {"id": "eye_l_iris", "bindings": [{"param": "ParamEyeLOpen", "property": "opacity", "inputRange": [1, 0], "outputRange": [1, 0]}]},
+            {"id": "eye_l_highlight", "defaultOpacity": 0.2, "bindings": [
+                {"param": "ParamEyeLOpen", "property": "opacity", "inputRange": [None, 0.14], "outputRange": [0, 1]},
+            ]},
+            {"id": "eye_l_eyelid_probe", "defaultOpacity": None, "bindings": None},
+            {"id": "torso", "bindings": [
+                {"param": "ParamBreath", "property": "breatheExpand", "outputRange": [None, "x"]},
+                {"param": "ParamBreath", "property": "breatheExpand", "outputRange": [-0.4, None]},
+            ]},
+        ]
+    }
+    sd_edge = audit_rig.build_stability_diagnostics(Path("."), edge_rig)
+    assert sd_edge["closedEyeLeak"]["ok"] is True, sd_edge["closedEyeLeak"]
+    assert sd_edge["breatheExpandOvershoot"]["ok"] is True, sd_edge["breatheExpandOvershoot"]
+    # Missing defaultOpacity falls back to fully opaque (matching renderer `?? 1`) without crashing.
+    sd_none_op = audit_rig.build_stability_diagnostics(
+        Path("."),
+        {"layers": [{"id": "eye_l_closed", "bindings": []}, {"id": "eye_l_white", "defaultOpacity": None, "bindings": None}]},
+    )
+    assert sd_none_op["closedEyeLeak"]["count"] == 1, sd_none_op["closedEyeLeak"]
+    edge_hits = audit_rig.build_stability_diagnostics(
+        Path("."),
+        {
+            "layers": [
+                {"id": "eye_l_closed", "bindings": []},
+                {"id": "eye_l_iris", "bindings": [{"param": "ParamEyeLOpen", "property": "opacity", "inputRange": [0.14, 0], "outputRange": [0, 1]}]},
+                {"id": "eye_r_closed", "bindings": []},
+                {"id": "eye_r_white", "defaultVisible": False, "bindings": []},
+                {"id": "torso", "bindings": [{"param": "ParamBreath", "property": "breatheExpand", "inputRange": [0, 1], "outputRange": [0, 1]}]},
+            ]
+        },
+    )
+    assert edge_hits["closedEyeLeak"]["count"] == 1 and edge_hits["closedEyeLeak"]["leaks"][0]["layerId"] == "eye_l_iris"
+    assert edge_hits["breatheExpandOvershoot"]["count"] == 1
+
+    # CLI --strict-stability: fail on [0,1] breath, pass on [0,0.04]; fail on closed eye leak, pass on fade.
+    with tempfile.TemporaryDirectory(prefix="mgem_v3_stab_") as td:
+        sd_dir = Path(td)
+        (sd_dir / "layers").mkdir()
+        dummy = np.zeros((16, 16, 4), dtype=np.uint8)
+        dummy[:, :, :3] = (180, 150, 140)
+        dummy[:, :, 3] = 255
+
+        def _prep(rig_obj: dict) -> None:
+            for l in rig_obj["layers"]:
+                p = sd_dir / l["src"]
+                p.parent.mkdir(parents=True, exist_ok=True)
+                Image.fromarray(dummy, "RGBA").save(str(p), format="PNG")
+            (sd_dir / "rig.json").write_text(json.dumps(rig_obj, indent=2), encoding="utf-8")
+
+        def _run_strict() -> tuple[int, dict]:
+            rc_i, out_i, err_i = run_cli(
+                LIVE2D_DIR / "audit_rig.py",
+                ["--character-dir", str(sd_dir), "--strict-stability", "--no-write", "--json"],
+                expect_ok=False,
+            )
+            assert "Traceback" not in err_i, err_i
+            return rc_i, json.loads(out_i)
+
+        base_rig = json.loads(json.dumps(tpl))
+        for l in base_rig["layers"]:
+            l["bbox"] = {"x": 8, "y": 8, "width": 16, "height": 16}
+            l["src"] = f"layers/{l['id']}.png"
+        for b in base_rig["bones"]:
+            if b["id"] in ("arm_l_upper", "arm_r_upper"):
+                b["inheritPerspective"] = True
+
+        r0 = json.loads(json.dumps(base_rig))
+        _prep(r0)
+        rc0, m0 = _run_strict()
+        assert rc0 == 0 and m0["stabilityDiagnostics"]["warningCount"] == 0, m0["stabilityDiagnostics"]["warnings"]
+
+        r_breath = json.loads(json.dumps(base_rig))
+        for l in r_breath["layers"]:
+            if l["id"] == "torso":
+                l["bindings"][0]["outputRange"] = [0, 1]
+        _prep(r_breath)
+        rc1, m1 = _run_strict()
+        sd1 = m1["stabilityDiagnostics"]
+        assert rc1 == 1 and sd1["breatheExpandOvershoot"]["ok"] is False
+        assert any(w["rule"] == "breatheExpandOvershoot" for w in sd1["warnings"]), sd1["warnings"]
+        assert len(m1["cubismAudit"]["checks"]) == 11
+
+        r_eye = json.loads(json.dumps(base_rig))
+        for l in r_eye["layers"]:
+            if l["id"] in ("eye_l_white", "eye_l_iris", "eye_l_highlight", "eye_r_white", "eye_r_iris"):
+                l["bindings"] = [bd for bd in l["bindings"] if bd.get("property") != "opacity"]
+        _prep(r_eye)
+        rc2, m2 = _run_strict()
+        sd2 = m2["stabilityDiagnostics"]
+        assert rc2 == 1 and sd2["closedEyeLeak"]["ok"] is False
+        leak_ids = sorted(x["layerId"] for x in sd2["closedEyeLeak"]["leaks"])
+        assert leak_ids == ["eye_l_highlight", "eye_l_iris", "eye_l_white", "eye_r_iris", "eye_r_white"], leak_ids
+        assert any(w["rule"] == "closedEyeLeak" for w in sd2["warnings"]), sd2["warnings"]
+        assert len(m2["cubismAudit"]["checks"]) == 11
+
+        # Without --strict-stability the 100-point legacy score alone still exits 0.
+        rc_loose2, out_l2, _ = run_cli(
+            LIVE2D_DIR / "audit_rig.py",
+            ["--character-dir", str(sd_dir), "--no-write", "--json"],
+        )
+        assert rc_loose2 == 0, "legacy score contract must remain decoupled from stability rules"
+
+        # Fixing just the eye fades (keeping template breath default) passes strict stability again.
+        r_fixed = json.loads(json.dumps(base_rig))
+        _prep(r_fixed)
+        rc3, m3 = _run_strict()
+        assert rc3 == 0 and m3["stabilityDiagnostics"]["warningCount"] == 0, m3["stabilityDiagnostics"]["warnings"]
+
+    print("  PASS v3: jointSeam (flat+ballJoint >=254, silhouette intact), --only safe update-rig, cavityRois/MaxArea, template & 2 new stability rules")
+    return {
+        "jointSeamRules": ["under", "over", "ballJoint"],
+        "jointSeamMinCompositeAlpha": 254,
+        "onlyUpdateRigPreservedUntouched": True,
+        "cavityRoisAndMaxArea": True,
+        "templateBreathMax": 0.04,
+        "stabilityRulesAdded": ["breatheExpandOvershoot", "closedEyeLeak"],
+    }
 
 
 if __name__ == "__main__":

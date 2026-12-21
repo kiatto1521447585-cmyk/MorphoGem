@@ -48,6 +48,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from k2d_imaging import (  # noqa: E402
+    apply_joint_seam_blend,
     bleed_transparent_rgb,
     configure_stdio_utf8,
     detect_fake_checkerboard,
@@ -267,13 +268,58 @@ def slice_layer(spec: dict, ctx: Context, defaults: dict) -> tuple[np.ndarray, i
     punched = 0
     if opt.get("punchCavities"):
         keep = render_mask(opt["cavityKeep"], shape, ctx) > 0.5 if "cavityKeep" in opt else None
-        alpha, punched = punch_cavities(
-            rgb_work,
-            alpha,
-            min_area=int(opt.get("cavityMinArea", 64)),
-            white_thresh=int(opt.get("cavityWhiteThreshold", 246)),
-            keep=keep,
-        )
+        rois_raw = opt.get("cavityRois")
+        rois = None
+        if rois_raw is not None:
+            if not isinstance(rois_raw, (list, tuple)) or len(rois_raw) == 0:
+                raise PlanError(
+                    f"layer {spec['id']}: 'cavityRois' must be a non-empty list of [x0, y0, x1, y1] rectangles"
+                )
+            rois = []
+            for idx, rect in enumerate(rois_raw):
+                if not isinstance(rect, (list, tuple)) or len(rect) != 4:
+                    raise PlanError(
+                        f"layer {spec['id']}: cavityRois[{idx}] must be [x0, y0, x1, y1], got {rect!r}"
+                    )
+                coords: list[int] = []
+                for v in rect:
+                    if isinstance(v, bool) or not isinstance(v, (int, float)):
+                        raise PlanError(
+                            f"layer {spec['id']}: cavityRois[{idx}] has non-numeric coordinate {v!r}"
+                        )
+                    if not np.isfinite(float(v)):
+                        raise PlanError(f"layer {spec['id']}: cavityRois[{idx}] has non-finite coordinate")
+                    coords.append(int(round(float(v))))
+                x0, y0, x1, y1 = coords
+                if x1 <= x0 or y1 <= y0:
+                    raise PlanError(
+                        f"layer {spec['id']}: cavityRois[{idx}] must satisfy x1 > x0 and y1 > y0, got {coords}"
+                    )
+                rois.append((x0, y0, x1, y1))
+        max_area_raw = opt.get("cavityMaxArea")
+        max_area = None
+        if max_area_raw is not None:
+            if isinstance(max_area_raw, bool) or not isinstance(max_area_raw, (int, float)):
+                raise PlanError(
+                    f"layer {spec['id']}: 'cavityMaxArea' must be a positive integer, got {max_area_raw!r}"
+                )
+            if not np.isfinite(float(max_area_raw)) or float(max_area_raw) != int(max_area_raw) or int(max_area_raw) <= 0:
+                raise PlanError(
+                    f"layer {spec['id']}: 'cavityMaxArea' must be a positive integer, got {max_area_raw!r}"
+                )
+            max_area = int(max_area_raw)
+        try:
+            alpha, punched = punch_cavities(
+                rgb_work,
+                alpha,
+                min_area=int(opt.get("cavityMinArea", 64)),
+                white_thresh=int(opt.get("cavityWhiteThreshold", 246)),
+                keep=keep,
+                rois=rois,
+                max_area=max_area,
+            )
+        except ValueError as exc:
+            raise PlanError(f"layer {spec['id']}: {exc}") from exc
 
     if "decontaminate" in spec:
         do_decontam = bool(spec["decontaminate"])
@@ -404,6 +450,68 @@ def apply_post_slice_refinements(
         )
         meta["underlapPx"] = reach_px
 
+    # 3. Joint seam anti-dark-band blend (solid under-extension + one-sided over feather).
+    joint_cfg = opt.get("jointSeam")
+    if joint_cfg is not None:
+        if not isinstance(joint_cfg, dict):
+            raise PlanError(f"layer {lid}: 'jointSeam' must be an object with 'role' and targets")
+        role = str(joint_cfg.get("role", "")).strip().lower()
+        if role not in ("under", "over"):
+            raise PlanError(
+                f"layer {lid}: jointSeam.role must be 'under' or 'over', got {joint_cfg.get('role')!r}"
+            )
+        if role == "under":
+            entries = joint_cfg.get("into", joint_cfg.get("against"))
+            field_name = "jointSeam.into"
+            px_raw = joint_cfg.get("px", joint_cfg.get("overlapPx", 18.0))
+            feather_raw = 0.0
+        else:
+            entries = joint_cfg.get("against", joint_cfg.get("into"))
+            field_name = "jointSeam.against"
+            px_raw = 0.0
+            feather_raw = joint_cfg.get("feather", 8.0)
+        target = _resolve_mask_union(entries, shape, ctx, lid, field_name)
+        if target is None:
+            raise PlanError(f"layer {lid}: 'jointSeam' requires non-empty 'into' (under) or 'against' (over) layer refs")
+        # Guard against self-reference / unknown layers (already checked by _resolve_mask_union).
+        for item in (entries if isinstance(entries, list) else [entries]):
+            if isinstance(item, str) and item.startswith("layer:") and item.split(":", 1)[1] == lid:
+                raise PlanError(f"layer {lid}: jointSeam {field_name} cannot reference itself")
+        try:
+            px_val = float(px_raw)
+            feather_val = float(feather_raw)
+        except (TypeError, ValueError, OverflowError):
+            raise PlanError(f"layer {lid}: jointSeam numeric fields must be finite numbers")
+        if not np.isfinite(px_val) or px_val < 0.0 or not np.isfinite(feather_val) or feather_val < 0.0:
+            raise PlanError(f"layer {lid}: jointSeam 'px'/'feather' must be non-negative finite numbers")
+        ball = joint_cfg.get("ballJoint")
+        if ball is not None:
+            if not isinstance(ball, dict) or "center" not in ball or "radius" not in ball:
+                raise PlanError(f"layer {lid}: jointSeam.ballJoint must be {{'center': [cx, cy], 'radius': r}}")
+            try:
+                radius_val = float(ball.get("radius"))
+            except (TypeError, ValueError, OverflowError):
+                raise PlanError(f"layer {lid}: jointSeam.ballJoint.radius must be a number")
+            if not np.isfinite(radius_val) or radius_val <= 0.0:
+                raise PlanError(f"layer {lid}: jointSeam.ballJoint.radius must be > 0")
+        cut_y = joint_cfg.get("cutY")
+        try:
+            rgba = apply_joint_seam_blend(
+                rgba,
+                role,
+                target,
+                px=px_val,
+                feather=feather_val,
+                ball_joint=ball,
+                cut_y=cut_y,
+            )
+        except ValueError as exc:
+            raise PlanError(f"layer {lid}: {exc}") from exc
+        meta["jointSeamRole"] = role
+        meta["jointSeamPx"] = px_val if role == "under" else feather_val
+        if ball is not None:
+            meta["jointSeamBallJoint"] = True
+
     return rgba, meta
 
 
@@ -491,13 +599,16 @@ def main() -> int:
 
     updated: list[str] = []
     rig_path = char_dir / "rig.json"
+    written_ids = {r["id"] for r in report if r.get("ok")}
     if args.update_rig and rig_path.exists():
         rig = json.loads(rig_path.read_text(encoding="utf-8"))
         for layer in rig.get("layers", []):
-            if layer["id"] in slices:
-                layer["bbox"] = slices[layer["id"]]["bbox"]
-                layer["src"] = slices[layer["id"]]["src"]
-                updated.append(layer["id"])
+            lid = layer.get("id")
+            # `--only <subset> --update-rig` must never overwrite untouched layers from stale history.
+            if lid in written_ids and lid in slices:
+                layer["bbox"] = slices[lid]["bbox"]
+                layer["src"] = slices[lid]["src"]
+                updated.append(lid)
         rig_path.write_text(json.dumps(rig, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     preview_path: str | None = None

@@ -123,39 +123,98 @@ def decontaminate_white(rgb: np.ndarray, alpha: np.ndarray, opaque_at: float = 0
     return np.clip(np.round(out), 0, 255).astype(np.uint8)
 
 
+def _normalize_cavity_rois(
+    rois: list[tuple[int, int, int, int]] | None, shape: tuple[int, int]
+) -> np.ndarray | None:
+    """Validate optional `[x0, y0, x1, y1]` ROI rects and return a clipped boolean union mask."""
+    if rois is None:
+        return None
+    if not isinstance(rois, (list, tuple)):
+        raise ValueError("punch_cavities: 'rois' must be a list of [x0, y0, x1, y1] rectangles")
+    if len(rois) == 0:
+        return None
+    h, w = int(shape[0]), int(shape[1])
+    mask = np.zeros((h, w), dtype=bool)
+    for idx, rect in enumerate(rois):
+        if not isinstance(rect, (list, tuple)) or len(rect) != 4:
+            raise ValueError(f"punch_cavities: rois[{idx}] must be [x0, y0, x1, y1]")
+        vals = []
+        for v in rect:
+            if isinstance(v, bool) or not isinstance(v, (int, float, np.integer, np.floating)):
+                raise ValueError(f"punch_cavities: rois[{idx}] has non-numeric coordinate {v!r}")
+            fv = float(v)
+            if not np.isfinite(fv):
+                raise ValueError(f"punch_cavities: rois[{idx}] has non-finite coordinate")
+            vals.append(int(round(fv)))
+        x0, y0, x1, y1 = vals
+        if x1 <= x0 or y1 <= y0:
+            raise ValueError(f"punch_cavities: rois[{idx}] must satisfy x1 > x0 and y1 > y0")
+        cx0, cy0, cx1, cy1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
+        if cx1 <= cx0 or cy1 <= cy0:
+            continue  # entirely outside the canvas -> safely ignored
+        mask[cy0:cy1, cx0:cx1] = True
+    if not bool(mask.any()):
+        raise ValueError("punch_cavities: 'rois' do not intersect the image")
+    return mask
+
+
 def punch_cavities(
     rgb: np.ndarray,
     alpha: np.ndarray,
     min_area: int = 64,
     white_thresh: int = 246,
     keep: np.ndarray | None = None,
+    rois: list[tuple[int, int, int, int]] | None = None,
+    max_area: int | None = None,
 ) -> tuple[np.ndarray, int]:
     """Make enclosed near-white regions (trapped background cavities) transparent.
 
     Returns (new_alpha, punched_component_count). `keep` is an optional boolean mask
     of regions that must never be punched (e.g. eye whites, teeth, white collars).
+    `rois` optionally restricts candidate cavities to the union of `[x0, y0, x1, y1]`
+    rectangles (white stripes/cuffs/pom-poms outside the ROI are never touched), and
+    `max_area` (positive int) skips any white component larger than that pixel area.
     """
     white = np.all(rgb >= white_thresh, axis=2) & (alpha > 0.5)
+    roi_mask = _normalize_cavity_rois(rois, alpha.shape[:2])
+    if roi_mask is not None:
+        white &= roi_mask
     if keep is not None:
         white &= ~keep
+    area_cap: int | None = None
+    if max_area is not None:
+        if isinstance(max_area, bool) or not isinstance(max_area, (int, np.integer)):
+            raise ValueError("punch_cavities: 'max_area' must be a positive integer")
+        if int(max_area) <= 0:
+            raise ValueError("punch_cavities: 'max_area' must be a positive integer")
+        area_cap = int(max_area)
     n, labels, stats, _ = cv2.connectedComponentsWithStats(white.astype(np.uint8), connectivity=4)
     out = alpha.copy()
     punched = 0
     hole = np.zeros(alpha.shape, dtype=np.uint8)
     for i in range(1, n):
-        if int(stats[i, cv2.CC_STAT_AREA]) >= min_area:
-            hole[labels == i] = 1
-            punched += 1
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        if area < min_area:
+            continue
+        if area_cap is not None and area > area_cap:
+            continue
+        hole[labels == i] = 1
+        punched += 1
     if punched:
         # Grow by 1px and blur so the anti-aliased cavity rim clears cleanly too.
         grown = cv2.dilate(hole, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
         soft = cv2.GaussianBlur(grown.astype(np.float32), (3, 3), 0.7)
         rim_est = np.clip((252.0 - rgb.min(axis=2).astype(np.float32)) / 68.0, 0.0, 1.0)
-        out = np.where(
+        modified = np.where(
             hole > 0,
             0.0,
             np.where(soft > 0, np.minimum(out, np.maximum(rim_est, 1.0 - soft)), out),
         )
+        if roi_mask is not None:
+            # Never alter alpha outside the declared cavity ROI (1px grow stays clipped).
+            out = np.where(roi_mask, modified, out)
+        else:
+            out = modified
     return out.astype(np.float32), punched
 
 
@@ -1047,6 +1106,171 @@ def extend_underlap_edt(
         old_w = np.clip(alpha_f / np.maximum(new_alpha, 1e-5), 0.0, 1.0)
         blended = out_rgb * old_w[:, :, None] + nearest_rgb * (1.0 - old_w[:, :, None])
         out_rgb[gained] = blended[gained]
+
+    out_rgb_u8 = np.clip(np.round(out_rgb), 0, 255).astype(np.uint8)
+    out_a_u8 = np.clip(np.round(new_alpha * 255.0), 0, 255).astype(np.uint8)
+    return bleed_transparent_rgb(np.dstack([out_rgb_u8, out_a_u8]))
+
+def make_ball_joint_mask(
+    shape: tuple[int, int], center: tuple[float, float] | list[float], radius: float
+) -> np.ndarray:
+    """Return a float32 circular ball-joint mask (1.0 inside the circle, anti-aliased 1px rim)."""
+    h, w = int(shape[0]), int(shape[1])
+    if not isinstance(center, (list, tuple)) or len(center) != 2:
+        raise ValueError("ballJoint.center must be [x, y]")
+    try:
+        cx, cy = float(center[0]), float(center[1])
+        r = float(radius)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("ballJoint requires numeric center=[x, y] and radius")
+    if not (np.isfinite(cx) and np.isfinite(cy) and np.isfinite(r)) or r <= 0.0:
+        raise ValueError("ballJoint center/radius must be finite and radius > 0")
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    d = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
+    return np.clip(r + 0.5 - d, 0.0, 1.0).astype(np.float32)
+
+
+def apply_joint_seam_blend(
+    rgba: np.ndarray,
+    role: str,
+    target_mask: np.ndarray,
+    *,
+    px: float = 18.0,
+    feather: float = 8.0,
+    ball_joint: dict | None = None,
+    cut_y: float | None = None,
+    taper_px: float = 1.5,
+) -> np.ndarray:
+    """Deterministic anti-dark-seam joint blend between two adjacent sliced layers.
+
+    The dark band at cut seams comes from feathering BOTH sides of a horizontal/diagonal cut:
+    mid-seam composited alpha is only 0.5 + 0.5 * (1 - 0.5) = 0.75.
+
+    Strategy (composited alpha = a_over + a_under * (1 - a_over) == 1.0 across the overlap band):
+      * role="under": solidly extend this lower layer into `target_mask` (the adjacent upper layer)
+        up to `px` pixels, keeping alpha at 1.0 through the whole overlap band and only tapering
+        in the last `taper_px` at the far end. RGB is filled from the nearest opaque pixel.
+        Optional `ball_joint={"center": [cx, cy], "radius": r}` clips the extension to the round
+        joint contour so rotated limbs keep a smooth arc instead of a hard flat chop.
+      * role="over": multiply this upper layer's alpha by a one-sided smooth ramp only within
+        `feather` pixels of the seam (EDT distance from `target_mask`, or distance to `cut_y`).
+        Pixels away from the seam stay at 1.0 and alpha is never increased, so the original outer
+        silhouette is never bloated. Optional `ball_joint` confines/smooths the ramp along the arc.
+    """
+    if not isinstance(rgba, np.ndarray) or rgba.ndim != 3 or rgba.shape[2] != 4:
+        raise ValueError(f"apply_joint_seam_blend expects HxWx4 RGBA array, got {getattr(rgba, 'shape', None)}")
+    role_n = str(role).strip().lower() if isinstance(role, str) else ""
+    if role_n not in ("under", "over"):
+        raise ValueError(f"apply_joint_seam_blend: role must be 'under' or 'over', got {role!r}")
+
+    h, w = rgba.shape[:2]
+    target_f = _as_mask_2d(target_mask, (h, w), "target_mask")
+    alpha_f = rgba[:, :, 3].astype(np.float32) / 255.0
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32) if cut_y is not None else (None, None)
+
+    ball_mask = None
+    if ball_joint is not None:
+        if not isinstance(ball_joint, dict):
+            raise ValueError("apply_joint_seam_blend: 'ball_joint' must be an object with center/radius")
+        ball_mask = make_ball_joint_mask((h, w), ball_joint.get("center"), ball_joint.get("radius"))
+
+    cut_val: float | None = None
+    if cut_y is not None:
+        try:
+            cut_val = float(cut_y)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("apply_joint_seam_blend: 'cut_y' must be a finite number")
+        if not np.isfinite(cut_val):
+            raise ValueError("apply_joint_seam_blend: 'cut_y' must be a finite number")
+
+    out_rgb = rgba[:, :, :3].astype(np.float32)
+    new_alpha = alpha_f.copy()
+
+    if role_n == "under":
+        try:
+            reach = float(px)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("apply_joint_seam_blend: 'px' must be a positive number")
+        if not np.isfinite(reach):
+            raise ValueError("apply_joint_seam_blend: 'px' must be a positive number")
+        if reach <= 0.0:
+            return rgba.copy()
+        src_bin = alpha_f >= 0.5
+        if not bool(src_bin.any()):
+            return rgba.copy()
+        allowed = target_f > 0.002
+        if ball_mask is not None:
+            allowed &= ball_mask >= 0.5
+        if cut_val is not None:
+            allowed &= np.abs(yy - cut_val) <= reach
+        if not bool(allowed.any()):
+            return rgba.copy()
+
+        dist, labels = cv2.distanceTransformWithLabels(
+            (~src_bin).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL
+        )
+        sy, sx = np.where(src_bin)
+        idx = np.clip(labels - 1, 0, len(sy) - 1)
+        nearest_rgb = rgba[sy[idx], sx[idx], :3].astype(np.float32)
+
+        try:
+            taper = float(taper_px)
+        except (TypeError, ValueError, OverflowError):
+            taper = 1.5
+        taper = max(0.0, min(taper if np.isfinite(taper) else 1.5, reach * 0.5))
+        inner = max(0.0, reach - taper)
+        if taper > 1e-3:
+            t = np.clip((dist - inner) / taper, 0.0, 1.0)
+            falloff = 1.0 - (t * t * (3.0 - 2.0 * t))
+        else:
+            falloff = (dist <= reach).astype(np.float32)
+        ext = allowed & (dist <= reach)
+        ext_alpha = np.where(ext, falloff, 0.0).astype(np.float32)
+        # Core of the overlap band is strictly opaque (alpha = 1.0), eliminating any 0.75 dark band.
+        # The taper only happens at the far rim of the extension (`dist > inner`), and the over
+        # layer stays at full opacity wherever its composited counterpart is not yet opaque.
+        core = allowed & (dist <= inner)
+        ext_alpha = np.where(core, 1.0, ext_alpha).astype(np.float32)
+        new_alpha = np.maximum(alpha_f, ext_alpha)
+        gained = new_alpha > (alpha_f + 1e-4)
+        if bool(gained.any()):
+            old_w = np.clip(alpha_f / np.maximum(new_alpha, 1e-5), 0.0, 1.0)
+            blended = out_rgb * old_w[:, :, None] + nearest_rgb * (1.0 - old_w[:, :, None])
+            out_rgb = out_rgb.copy()
+            out_rgb[gained] = blended[gained]
+    else:
+        try:
+            feath = float(feather)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("apply_joint_seam_blend: 'feather' must be a non-negative number")
+        if not np.isfinite(feath) or feath < 0.0:
+            raise ValueError("apply_joint_seam_blend: 'feather' must be a non-negative number")
+        if feath <= 0.0:
+            return rgba.copy()
+        if cut_val is not None:
+            dist_to_seam = np.abs(yy - cut_val)
+        else:
+            target_bin = target_f > 0.5
+            if not bool(target_bin.any()):
+                return rgba.copy()
+            # Under-extension support: the over layer may feather only where the under layer is
+            # solidly opaque (or within 2px of it), guaranteeing a_over + a_under*(1-a_over) == 1.
+            under_opaque = target_f >= 0.999
+            if not bool(under_opaque.any()):
+                return rgba.copy()
+            dist_to_under = cv2.distanceTransform((~under_opaque).astype(np.uint8), cv2.DIST_L2, 5)
+            dist_to_seam = cv2.distanceTransform((~target_bin).astype(np.uint8), cv2.DIST_L2, 5)
+        t = np.clip(dist_to_seam / feath, 0.0, 1.0)
+        ramp = t * t * (3.0 - 2.0 * t)
+        if cut_val is None:
+            # One-sided feather restricted to the under-extension core (2px safety collar so the
+            # transition is seamless, never leaving a semi-transparent hole beyond the solid under).
+            ramp = np.where(dist_to_under <= 2.0, ramp, 1.0)
+        if ball_mask is not None:
+            # Follow the ball-joint arc: fade only inside the circle; outside it keep alpha at 1.0
+            # so we never thin the layer where no under-extension exists (prevents edge holes).
+            ramp = np.where(ball_mask >= 0.5, ramp, 1.0)
+        new_alpha = np.clip(alpha_f * ramp, 0.0, 1.0)
 
     out_rgb_u8 = np.clip(np.round(out_rgb), 0, 255).astype(np.uint8)
     out_a_u8 = np.clip(np.round(new_alpha * 255.0), 0, 255).astype(np.uint8)
