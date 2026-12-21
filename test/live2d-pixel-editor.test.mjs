@@ -442,6 +442,44 @@ test('alphaClean dehalos high-opacity outer white fringe via White-to-Alpha whil
   assert.ok(hPx[3] > expectedA && hPx[3] < 240, `expected blended A in (${expectedA},240), got ${hPx[3]}`);
 });
 
+test('alphaClean removes tinted light-pink fringe outside dark wine-red lineart without hurting pink highlights', () => {
+  // 12x9 patch:
+  // - x=0..1: transparent
+  // - x=2: 1px light-pink outer fringe [200, 134, 146, 235] (lum=155.1 > 150, sat=66 in [48..85])
+  // - x=3..4: dark burgundy lineart C_edge = [118, 26, 44, 255] (nLum=55.6, delta=99.5 >= 60)
+  // - x=5..8: interior solid pink highlight [246, 178, 196, 255]
+  // - x=9: soft pastel pink [240, 156, 176, 255] (nLum=183.4)
+  // - x=10: outer pink highlight [246, 178, 196, 255] (lum=200.4, delta vs x=9 is 17 < 60 -> MUST NOT touch!)
+  // - x=11: transparent
+  const w = 12, h = 9;
+  const buf = new Uint8ClampedArray(w * h * 4);
+  const setPx = (x, y, rgba) => buf.set(rgba, (y * w + x) * 4);
+  for (let y = 1; y <= 7; y++) {
+    setPx(2, y, [200, 134, 146, 235]);
+    setPx(3, y, [118, 26, 44, 255]);
+    setPx(4, y, [118, 26, 44, 255]);
+    for (let x = 5; x <= 8; x++) setPx(x, y, [246, 178, 196, 255]);
+    setPx(9, y, [240, 156, 176, 255]);
+    setPx(10, y, [246, 178, 196, 255]);
+  }
+  applyBrushDab(buf, w, h, { x: 6, y: 4, radius: 6, opacity: 1, hardness: 1, mode: 'alphaClean' });
+
+  // 1. Light-pink fringe next to dark burgundy lineart became smooth burgundy AA edge
+  const fixed = Array.from(buf.subarray((4 * w + 2) * 4, (4 * w + 2) * 4 + 4));
+  const lumP = 0.299 * 200 + 0.587 * 134 + 0.114 * 146;
+  const lumE = 0.299 * 118 + 0.587 * 26 + 0.114 * 44;
+  const expectedA = Math.round(235 * ((255 - lumP) / (255 - lumE)));
+  assert.deepEqual(fixed.slice(0, 3), [118, 26, 44]);
+  assert.ok(Math.abs(fixed[3] - expectedA) <= 2, `expected smooth burgundy AA alpha ~${expectedA}, got ${fixed[3]}`);
+
+  // 2. Dark burgundy lineart untouched
+  assert.deepEqual(Array.from(buf.subarray((4 * w + 3) * 4, (4 * w + 3) * 4 + 4)), [118, 26, 44, 255]);
+  // 3. Interior pink highlight untouched
+  assert.deepEqual(Array.from(buf.subarray((4 * w + 6) * 4, (4 * w + 6) * 4 + 4)), [246, 178, 196, 255]);
+  // 4. Outer pastel pink highlight (no dark neighbor >= 60 delta) untouched
+  assert.deepEqual(Array.from(buf.subarray((4 * w + 10) * 4, (4 * w + 10) * 4 + 4)), [246, 178, 196, 255]);
+});
+
 test('editor UI has bilingual labels and no HTML injection sinks', async () => {
   const src = await readFile(new URL('../public/live2d/pixel-editor.mjs', import.meta.url), 'utf8');
   assert.doesNotMatch(src, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);

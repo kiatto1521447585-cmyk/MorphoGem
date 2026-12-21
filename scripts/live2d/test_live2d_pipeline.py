@@ -3228,12 +3228,62 @@ def test_v3_joint_cavity_only_stability() -> dict:
         rc3, m3 = _run_strict()
         assert rc3 == 0 and m3["stabilityDiagnostics"]["warningCount"] == 0, m3["stabilityDiagnostics"]["warnings"]
 
-    print("  PASS v3: jointSeam (flat+ballJoint >=254, silhouette intact), --only safe update-rig, cavityRois/MaxArea, template & 2 new stability rules")
+    # ---- 5. White-to-Alpha 2px outer-edge dehalo (neutral + burgundy light-pink fringe + slice_layers auto-skip) ----
+    import k2d_imaging as k2d_mod  # noqa: E402
+
+    dh_rgba = np.zeros((16, 18, 4), dtype=np.uint8)
+    # x=2: light-pink outer fringe (lum=155.1, sat=66) next to dark wine-red lineart at x=3..4
+    dh_rgba[2:14, 2] = [200, 134, 146, 235]
+    dh_rgba[2:14, 3:5] = [118, 26, 44, 255]
+    # x=5..10: interior pink highlight (must stay untouched!)
+    dh_rgba[2:14, 5:11] = [246, 178, 196, 255]
+    # x=11: neutral bright gray outer fringe next to dark charcoal ink at x=12..13 -> wait put ink at x=11..12, fringe at x=13
+    dh_rgba[2:14, 11:13] = [40, 32, 36, 255]
+    dh_rgba[2:14, 13] = [190, 190, 190, 240]
+    cleaned_dh, dh_cnt = k2d_mod.dehalo_white_outer_edge(dh_rgba)
+    assert dh_cnt >= 24, f"Expected both tinted and neutral outer fringes cleaned, got {dh_cnt}"
+    # Light-pink fringe converted to smooth burgundy AA edge
+    assert tuple(int(v) for v in cleaned_dh[8, 2, :3]) == (118, 26, 44)
+    assert 100 <= int(cleaned_dh[8, 2, 3]) <= 135, int(cleaned_dh[8, 2, 3])
+    # Neutral gray fringe converted to smooth charcoal AA edge
+    assert tuple(int(v) for v in cleaned_dh[8, 13, :3]) == (40, 32, 36)
+    assert 60 <= int(cleaned_dh[8, 13, 3]) <= 85, int(cleaned_dh[8, 13, 3])
+    # Interior pink highlight untouched
+    assert tuple(int(v) for v in cleaned_dh[8, 7]) == (246, 178, 196, 255)
+
+    # End-to-end slice_layers.py check: white-bg body runs auto dehalo, while eye_l_white & soft feather skip it
+    with tempfile.TemporaryDirectory(prefix="mgem_v3_dehalo_") as td:
+        dh_dir = Path(td) / "dh"
+        (dh_dir / "generated").mkdir(parents=True, exist_ok=True)
+        # Pure-white background with dark wine-red rectangle ringed by a realistic 2px light-pink outer bead
+        # (inner ring y=15 stays alpha=255 after extract_fg_alpha+decontaminate_white unless dehalo_white_outer_edge cleans it)
+        wb = np.full((64, 64, 3), 255, dtype=np.uint8)
+        wb[14:50, 14:50] = [212, 148, 158]  # light-pink outer bead (sat=64, lum=168.3)
+        wb[16:48, 16:48] = [118, 26, 44]    # dark burgundy border
+        wb[19:45, 19:45] = [246, 178, 196]  # interior pink fill
+        Image.fromarray(wb, "RGB").save(str(dh_dir / "generated" / "part.png"), format="PNG")
+        dh_plan = {
+            "sources": {"part": "generated/part.png"},
+            "layers": [
+                {"id": "torso", "source": "part"},
+                {"id": "eye_l_white", "source": "part"},
+                {"id": "soft_ribbon", "source": "part", "feather": 2.0},
+            ],
+        }
+        (dh_dir / "plan.json").write_text(json.dumps(dh_plan), encoding="utf-8")
+        _, dh_out, _ = run_cli(LIVE2D_DIR / "slice_layers.py", ["--character-dir", str(dh_dir), "--plan", str(dh_dir / "plan.json")])
+        dh_rep = {r["id"]: r for r in json.loads(dh_out)["layers"]}
+        assert dh_rep["torso"].get("whiteEdgeDehaloPx", 0) > 0, dh_rep["torso"]
+        assert "whiteEdgeDehaloPx" not in dh_rep["eye_l_white"], dh_rep["eye_l_white"]
+        assert "whiteEdgeDehaloPx" not in dh_rep["soft_ribbon"], dh_rep["soft_ribbon"]
+
+    print("  PASS v3: jointSeam (flat+ballJoint >=254, silhouette intact), --only safe update-rig, cavityRois/MaxArea, white-edge dehalo, template & 2 new stability rules")
     return {
         "jointSeamRules": ["under", "over", "ballJoint"],
         "jointSeamMinCompositeAlpha": 254,
         "onlyUpdateRigPreservedUntouched": True,
         "cavityRoisAndMaxArea": True,
+        "whiteEdgeDehaloPx": dh_rep["torso"]["whiteEdgeDehaloPx"],
         "templateBreathMax": 0.04,
         "stabilityRulesAdded": ["breatheExpandOvershoot", "closedEyeLeak"],
     }

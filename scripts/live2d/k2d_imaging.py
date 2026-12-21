@@ -123,6 +123,132 @@ def decontaminate_white(rgb: np.ndarray, alpha: np.ndarray, opaque_at: float = 0
     return np.clip(np.round(out), 0, 255).astype(np.uint8)
 
 
+_DISK2_OFFSETS = tuple(
+    (dy, dx, dy * dy + dx * dx)
+    for dy in range(-2, 3)
+    for dx in range(-2, 3)
+    if 0 < (dy * dy + dx * dx) <= 4
+)
+_DISK2_KERNEL = np.array(
+    [[1 if (dy * dy + dx * dx) <= 4 else 0 for dx in range(-2, 3)] for dy in range(-2, 3)],
+    dtype=np.uint8,
+)
+
+
+def dehalo_white_outer_edge(
+    rgba: np.ndarray,
+    *,
+    alpha_min: int = 148,
+    neutral_lum: float = 140.0,
+    neutral_sat: float = 48.0,
+    tinted_lum: float = 150.0,
+    tinted_sat: float = 85.0,
+    neutral_dark_delta: float = 24.0,
+    tinted_dark_delta: float = 60.0,
+) -> tuple[np.ndarray, int]:
+    """Convert residual 1-2px high-opacity white/pink outer-edge halo beads into smooth anti-aliased lineart.
+
+    Mirrors the Studio pixel-editor `alphaClean` White-to-Alpha rule:
+      - Only touches pixels within 2px (`dx^2 + dy^2 <= 4`) of transparency (`alpha == 0`),
+        so interior white stripes, highlights, and fills remain 100% untouched.
+      - Neutral outer white/light-gray fringe (`lum > 140 && sat < 48`) requires a darker opaque
+        neighbor (`na >= 180 && lum - nLum >= 24`); tinted/warm outer fringe such as dark wine-red
+        lineart blended onto white (`lum > 150 && sat < 85`) requires a clearly darker inner lineart
+        neighbor (`na >= 180 && lum - nLum >= 60`).
+      - Replaces fringe RGB with weighted inner edge RGB `C_edge` and recomputes smooth coverage
+        `alpha * clamp((255 - lum) / max(32, 255 - lum_edge), 0, 1)`.
+
+    Returns `(cleaned_rgba, modified_pixel_count)`.
+    """
+    if not isinstance(rgba, np.ndarray) or rgba.ndim != 3 or rgba.shape[2] != 4:
+        raise ValueError(f"dehalo_white_outer_edge expects HxWx4 RGBA array, got {getattr(rgba, 'shape', None)}")
+
+    h, w = rgba.shape[:2]
+    out = rgba.copy()
+    a = rgba[:, :, 3]
+    zero_a = (a <= 16).astype(np.uint8)
+    if not bool(zero_a.any()):
+        return out, 0
+
+    near_zero = cv2.dilate(zero_a, _DISK2_KERNEL) > 0
+    outer = (a >= int(alpha_min)) & near_zero
+    if not bool(outer.any()):
+        return out, 0
+
+    rgb_f = rgba[:, :, :3].astype(np.float32)
+    lum = 0.299 * rgb_f[:, :, 0] + 0.587 * rgb_f[:, :, 1] + 0.114 * rgb_f[:, :, 2]
+    sat = rgb_f.max(axis=2) - rgb_f.min(axis=2)
+
+    neutral = outer & (lum > float(neutral_lum)) & (sat < float(neutral_sat))
+    tinted = outer & (~neutral) & (lum > float(tinted_lum)) & (sat < float(tinted_sat))
+    cand = neutral | tinted
+    if not bool(cand.any()):
+        return out, 0
+
+    ys, xs = np.nonzero(cand)
+    is_tinted = tinted[ys, xs]
+    lum_c = lum[ys, xs]
+    ca_c = a[ys, xs].astype(np.float32)
+    min_delta = np.where(is_tinted, float(tinted_dark_delta), float(neutral_dark_delta))
+
+    er = np.zeros(ys.size, dtype=np.float32)
+    eg = np.zeros(ys.size, dtype=np.float32)
+    eb = np.zeros(ys.size, dtype=np.float32)
+    w_sum = np.zeros(ys.size, dtype=np.float32)
+
+    for dy, dx, nd2 in _DISK2_OFFSETS:
+        ny = ys + dy
+        nx = xs + dx
+        inb = (ny >= 0) & (ny < h) & (nx >= 0) & (nx < w)
+        if not bool(inb.any()):
+            continue
+        idx = np.nonzero(inb)[0]
+        ny_v = ny[idx]
+        nx_v = nx[idx]
+        na = a[ny_v, nx_v].astype(np.float32)
+        n_lum = lum[ny_v, nx_v]
+        n_sat = sat[ny_v, nx_v]
+        delta = lum_c[idx] - n_lum
+        ok = (
+            (na >= 180.0)
+            & (delta >= min_delta[idx])
+            & ~((n_lum > float(neutral_lum)) & (n_sat < float(neutral_sat)))
+            & ~(is_tinted[idx] & (n_lum > float(tinted_lum)) & (n_sat < float(tinted_sat)))
+        )
+        if not bool(ok.any()):
+            continue
+        k = idx[ok]
+        ny_k = ny[k]
+        nx_k = nx[k]
+        nw = (a[ny_k, nx_k].astype(np.float32) / 255.0) * (lum_c[k] - lum[ny_k, nx_k]) / float(nd2)
+        er[k] += rgb_f[ny_k, nx_k, 0] * nw
+        eg[k] += rgb_f[ny_k, nx_k, 1] * nw
+        eb[k] += rgb_f[ny_k, nx_k, 2] * nw
+        w_sum[k] += nw
+
+    hit = w_sum > 0.0
+    if not bool(hit.any()):
+        return out, 0
+
+    hy = ys[hit]
+    hx = xs[hit]
+    ws = w_sum[hit]
+    er_h = er[hit] / ws
+    eg_h = eg[hit] / ws
+    eb_h = eb[hit] / ws
+    lum_edge = 0.299 * er_h + 0.587 * eg_h + 0.114 * eb_h
+    cov = np.clip((255.0 - lum_c[hit]) / np.maximum(32.0, 255.0 - lum_edge), 0.0, 1.0)
+    out_a = np.clip(np.round(ca_c[hit] * cov), 0, 255).astype(np.uint8)
+
+    out[hy, hx, 0] = np.clip(np.round(er_h), 0, 255).astype(np.uint8)
+    out[hy, hx, 1] = np.clip(np.round(eg_h), 0, 255).astype(np.uint8)
+    out[hy, hx, 2] = np.clip(np.round(eb_h), 0, 255).astype(np.uint8)
+    out[hy, hx, 3] = out_a
+    if bool((out_a == 0).any()):
+        out = bleed_transparent_rgb(out)
+    return out, int(hy.size)
+
+
 def _normalize_cavity_rois(
     rois: list[tuple[int, int, int, int]] | None, shape: tuple[int, int]
 ) -> np.ndarray | None:

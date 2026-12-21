@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -51,6 +52,7 @@ from k2d_imaging import (  # noqa: E402
     apply_joint_seam_blend,
     bleed_transparent_rgb,
     configure_stdio_utf8,
+    dehalo_white_outer_edge,
     detect_fake_checkerboard,
     extend_underlap_edt,
     extract_diff_patch,
@@ -64,6 +66,12 @@ from k2d_imaging import (  # noqa: E402
     save_rgba,
     split_left_right,
     tight_crop,
+)
+
+
+_SKIP_DEHALO_WHITE_RE = re.compile(
+    r"(?:white|sclera|highlight|catchlight|sparkle|shine|blush|cheek|shadow|glow|teeth|tooth)",
+    re.IGNORECASE,
 )
 
 
@@ -145,6 +153,7 @@ class Context:
         self._alpha: dict[str, np.ndarray] = {}
         self._has_alpha: dict[str, bool] = {}
         self.layer_alpha: dict[str, np.ndarray] = {}
+        self.dehalo_counts: dict[str, int] = {}
         self.warnings: list[str] = []
         self.current_source = ""
         self.shape: tuple[int, int] | None = None
@@ -331,6 +340,22 @@ def slice_layer(spec: dict, ctx: Context, defaults: dict) -> tuple[np.ndarray, i
     rgba = make_rgba(rgb_work, alpha, decontaminate=do_decontam)
     if not do_decontam and (ctx._has_alpha.get(key, False) or is_diff_patch):
         rgba = bleed_transparent_rgb(rgba)
+
+    if "dehaloWhiteEdge" in spec:
+        do_dehalo_white = bool(spec["dehaloWhiteEdge"])
+    else:
+        default_dehalo = bool(defaults.get("dehaloWhiteEdge", True))
+        do_dehalo_white = bool(
+            default_dehalo
+            and do_decontam
+            and not opt.get("purifySclera")
+            and feather <= 0.5
+            and not _SKIP_DEHALO_WHITE_RE.search(str(spec.get("id") or ""))
+        )
+    if do_dehalo_white:
+        rgba, dehalo_px = dehalo_white_outer_edge(rgba)
+        if dehalo_px > 0:
+            ctx.dehalo_counts[spec["id"]] = dehalo_px
 
     split_side = opt.get("splitSide")
     if split_side is not None:
@@ -579,6 +604,7 @@ def main() -> int:
             rel = f"layers/{spec['id']}.png"
             save_rgba(img, char_dir / rel)
             slices[spec["id"]] = {"src": rel, "bbox": bbox}
+            dehalo_px = ctx.dehalo_counts.get(spec["id"], 0)
             report.append(
                 {
                     "id": spec["id"],
@@ -586,6 +612,7 @@ def main() -> int:
                     "src": rel,
                     "bbox": bbox,
                     "cavitiesPunched": punched,
+                    **({"whiteEdgeDehaloPx": dehalo_px} if dehalo_px > 0 else {}),
                     **refine_meta,
                 }
             )

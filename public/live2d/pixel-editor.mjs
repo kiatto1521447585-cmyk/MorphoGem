@@ -174,7 +174,7 @@ export function applyBrushDab(rgba, width, height, {
           for (let nx = nx0; nx <= nx1; nx++) {
             const nd2 = dy2 + (nx - px) * (nx - px);
             if (!nd2 || nd2 > 4) continue;
-            if (samples[rowOff + (nx - sx) * 4 + 3] === 0) {
+            if (samples[rowOff + (nx - sx) * 4 + 3] <= 16) {
               isOuterEdge = true;
               break;
             }
@@ -198,7 +198,10 @@ export function applyBrushDab(rgba, width, height, {
         } else {
           const lum = 0.299 * cr + 0.587 * cg + 0.114 * cb;
           const sat = Math.max(cr, cg, cb) - Math.min(cr, cg, cb);
-          if (lum <= 140 || sat >= 48) continue;
+          const neutralFringe = lum > 140 && sat < 48;
+          const tintedFringe = !neutralFringe && lum > 150 && sat < 85;
+          if (!neutralFringe && !tintedFringe) continue;
+          const minDarkDelta = tintedFringe ? 60 : 24;
           let er = 0, eg = 0, eb = 0, wSum = 0;
           for (let ny = ny0; ny <= ny1; ny++) {
             const dy2 = (ny - py) * (ny - py);
@@ -211,9 +214,10 @@ export function applyBrushDab(rgba, width, height, {
               if (na < 180) continue;
               const nr = samples[nOff], ng = samples[nOff + 1], nb = samples[nOff + 2];
               const nLum = 0.299 * nr + 0.587 * ng + 0.114 * nb;
-              if (nLum >= lum - 24) continue;
+              if (lum - nLum < minDarkDelta) continue;
               const nSat = Math.max(nr, ng, nb) - Math.min(nr, ng, nb);
               if (nLum > 140 && nSat < 48) continue;
+              if (tintedFringe && nLum > 150 && nSat < 85) continue;
               const nw = (na / 255) * (lum - nLum) / nd2;
               er += nr * nw;
               eg += ng * nw;
