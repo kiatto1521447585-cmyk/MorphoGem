@@ -63,20 +63,32 @@ function channels(color) {
  */
 export function applyBrushDab(rgba, width, height, {
   x, y, radius = 8, opacity = 1, hardness = 1, mode = 'brush', color = [0, 0, 0],
-  dx = 0, dy = 0,
+  dx = 0, dy = 0, source = null, cloneOffsetX = 0, cloneOffsetY = 0, alphaCutoff = 148,
 } = {}) {
   checkBuffer(rgba, width, height);
   if (![x, y, radius, opacity, hardness, dx, dy].every(Number.isFinite) ||
       radius <= 0 || opacity <= 0) return null;
   const repair = mode === 'smudge' || mode === 'blur';
-  if (!repair && mode !== 'brush' && mode !== 'erase') throw new TypeError('Unknown brush mode');
+  const validMode = repair || mode === 'brush' || mode === 'erase' || mode === 'clone' || mode === 'alphaClean';
+  if (!validMode) throw new TypeError('Unknown brush mode');
+  if (mode === 'clone' && (!Number.isFinite(cloneOffsetX) || !Number.isFinite(cloneOffsetY))) return null;
   const left = Math.max(0, Math.ceil(x - radius)), top = Math.max(0, Math.ceil(y - radius));
   const right = Math.min(width - 1, Math.floor(x + radius)), bottom = Math.min(height - 1, Math.floor(y + radius));
   if (left > right || top > bottom) return null;
   const pigment = mode === 'brush' ? channels(color) : null;
   const strength = unit(opacity) * unit((pigment?.[3] ?? 255) / 255);
   const core = unit(hardness) * radius;
+  const cutoff = clamp(Number.isFinite(alphaCutoff) ? alphaCutoff : 148, 16, 250);
   let samples, sx, sy, stride, dragX = 0, dragY = 0;
+  let cloneSrc = null;
+  if (mode === 'clone') {
+    if (source) {
+      checkBuffer(source, width, height);
+      cloneSrc = source;
+    } else {
+      cloneSrc = rgba.slice();
+    }
+  }
   if (repair) {
     if (mode === 'smudge') {
       const dist = Math.hypot(dx, dy);
@@ -115,6 +127,32 @@ export function applyBrushDab(rgba, width, height, {
       } else if (mode === 'erase') {
         rgba[i + 3] = Math.round(alpha * (1 - weight));
         if (!rgba[i + 3]) rgba[i] = rgba[i + 1] = rgba[i + 2] = 0;
+      } else if (mode === 'clone') {
+        const srcX = Math.round(px + cloneOffsetX);
+        const srcY = Math.round(py + cloneOffsetY);
+        if (srcX < 0 || srcX >= width || srcY < 0 || srcY >= height) continue;
+        const j = (srcY * width + srcX) * 4;
+        const sa = cloneSrc[j + 3];
+        const wDst = alpha * (1 - weight);
+        const wSrc = sa * weight;
+        const outA = wDst + wSrc;
+        if (outA < 0.5) {
+          rgba[i] = rgba[i + 1] = rgba[i + 2] = rgba[i + 3] = 0;
+        } else {
+          for (let c = 0; c < 3; c++) {
+            rgba[i + c] = Math.round((rgba[i + c] * wDst + cloneSrc[j + c] * wSrc) / outA);
+          }
+          rgba[i + 3] = Math.round(outA);
+        }
+      } else if (mode === 'alphaClean') {
+        // Clean only low-alpha fringe / haze specks; preserve opaque core & surviving anti-aliased RGB intact.
+        if (!alpha || alpha >= cutoff) continue;
+        const ratio = alpha / cutoff;
+        const remove = clamp(weight * (1.28 - ratio * 0.92), 0, 1);
+        const nextA = Math.round(alpha * (1 - remove));
+        if (nextA === alpha) continue;
+        rgba[i + 3] = nextA;
+        if (!nextA) rgba[i] = rgba[i + 1] = rgba[i + 2] = 0;
       } else {
         if (!alpha) continue;
         // A stationary repair dab softens; moving smudge samples behind the cursor.
@@ -265,6 +303,7 @@ export function createLayerPixelEditorModal({ tr = translate, onApply, onClose, 
     const toolButtons = new Map();
     for (const [id, key] of [
       ['brush', 'pixelBrush'], ['erase', 'pixelEraser'], ['pick', 'pixelPicker'],
+      ['clone', 'pixelClone'], ['alphaClean', 'pixelAlphaClean'],
       ['blur', 'pixelBlur'], ['smudge', 'pixelSmudge'],
     ]) {
       const btn = button(toolbar, key, () => selectTool(id));
@@ -329,6 +368,8 @@ export function createLayerPixelEditorModal({ tr = translate, onApply, onClose, 
     const original = working.data.slice();
     const ring = element('div', stage, 'vp2d-pixel-ring');
     ring.hidden = true;
+    const cloneMarker = element('div', stage, 'vp2d-pixel-clone-src');
+    cloneMarker.hidden = true;
     // Keep full snapshots for exact undo but bound memory on high-resolution layers.
     const steps = Math.max(1, Math.floor(96 * 1024 * 1024 / original.byteLength) - 1);
     const history = createPixelHistory(Math.min(20, steps));
@@ -355,6 +396,19 @@ export function createLayerPixelEditorModal({ tr = translate, onApply, onClose, 
     let busy = false, closed = false, comparing = false, space = false;
     let gesture = null, zoom = 1, panX = 0, panY = 0, fitted = true;
     let previousTool = 'brush', previewHeld = false;
+    let cloneOrigin = null;
+    function updateCloneMarker(activeImgPoint = null) {
+      if (mode !== 'clone' || !cloneOrigin || comparing || busy) {
+        cloneMarker.hidden = true;
+        return;
+      }
+      const srcPt = gesture?.kind === 'paint' && gesture.brush?.mode === 'clone' && activeImgPoint
+        ? { x: activeImgPoint.x + gesture.brush.cloneOffsetX, y: activeImgPoint.y + gesture.brush.cloneOffsetY }
+        : cloneOrigin;
+      cloneMarker.hidden = false;
+      cloneMarker.style.left = (panX + srcPt.x * zoom) + 'px';
+      cloneMarker.style.top = (panY + srcPt.y * zoom) + 'px';
+    }
     function updateButtons() {
       undo.disabled = busy || !history.canUndo();
       redo.disabled = busy || !history.canRedo();
@@ -383,14 +437,17 @@ export function createLayerPixelEditorModal({ tr = translate, onApply, onClose, 
       stage.classList.toggle('comparing', show);
       ctx.putImageData(show ? new ImageData(original, width, height) : working, 0, 0);
       updateCursor();
+      updateCloneMarker();
     }
     function selectTool(next) {
       if (gesture || busy) return;
       setCompare(false);
       if (next === 'pick' && mode !== 'pick') previousTool = mode;
       mode = next;
+      message.textContent = '';
       for (const [key, btn] of toolButtons) pressed(btn, key === mode);
       updateCursor();
+      updateCloneMarker();
     }
     function sample(point) {
       const x = Math.floor(point.x), y = Math.floor(point.y);
@@ -407,6 +464,7 @@ export function createLayerPixelEditorModal({ tr = translate, onApply, onClose, 
       canvas.style.transform = 'translate(' + panX + 'px,' + panY + 'px) scale(' + zoom + ')';
       canvas.style.imageRendering = zoom >= 3 ? 'pixelated' : 'auto';
       zoomLabel.textContent = Math.round(zoom * 100) + '%';
+      updateCloneMarker();
     }
     function fit() {
       fitted = true;
@@ -483,19 +541,42 @@ export function createLayerPixelEditorModal({ tr = translate, onApply, onClose, 
       stage.focus({ preventScroll: true });
       const p = local(ev);
       const pan = ev.button === 1 || space;
+      if (!pan && ev.altKey && mode === 'clone') {
+        const pt = toImage(p);
+        if (pt.x >= 0 && pt.x < width && pt.y >= 0 && pt.y < height) {
+          cloneOrigin = { x: pt.x, y: pt.y };
+          message.textContent = '';
+          updateCloneMarker();
+        }
+        return;
+      }
       if (!pan && (ev.altKey || mode === 'pick')) return sample(toImage(p));
       if (!pan && comparing) return;
+      if (!pan && mode === 'clone' && !cloneOrigin) {
+        message.textContent = label('pixelCloneHint');
+        return;
+      }
       stage.setPointerCapture(ev.pointerId);
       if (pan) {
         fitted = false;
         gesture = { id: ev.pointerId, kind: 'pan', last: p };
       } else {
+        const startPt = toImage(p);
+        const cloneExtra = mode === 'clone'
+          ? {
+            source: working.data.slice(),
+            cloneOffsetX: cloneOrigin.x - startPt.x,
+            cloneOffsetY: cloneOrigin.y - startPt.y,
+          }
+          : null;
         gesture = {
-          id: ev.pointerId, kind: 'paint', last: toImage(p),
+          id: ev.pointerId, kind: 'paint', last: startPt,
           brush: { mode, radius: Number(size.value) / 2, opacity: Number(opacity.value) / 100,
-            hardness: Number(hardness.value) / 100, color: channels(color.value) },
+            hardness: Number(hardness.value) / 100, color: channels(color.value), ...(cloneExtra || {}) },
         };
+        message.textContent = '';
         paint(gesture.last, true);
+        updateCloneMarker(startPt);
       }
       updateCursor(ev);
     });
@@ -509,7 +590,9 @@ export function createLayerPixelEditorModal({ tr = translate, onApply, onClose, 
         gesture.last = p;
         transform();
       } else {
-        paint(toImage(p));
+        const imgPt = toImage(p);
+        paint(imgPt);
+        updateCloneMarker(imgPt);
       }
     }
     function finish(ev) {
@@ -517,6 +600,7 @@ export function createLayerPixelEditorModal({ tr = translate, onApply, onClose, 
       if (ev?.type === 'pointerup') move(ev);
       if (gesture.changed) commit();
       gesture = null;
+      updateCloneMarker();
       updateCursor(ev?.type === 'pointerup' ? ev : null);
     }
     stage.addEventListener('pointermove', move);

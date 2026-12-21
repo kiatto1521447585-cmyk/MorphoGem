@@ -327,6 +327,67 @@ test('layers-only preview writes its existing document and refreshes the synchro
   assert.equal(f.files.get(f.a.path), f.editedLayerPngs.get('A'));
 });
 
+test('clone stamp copies intact straight RGBA texture across gaps without dark halos or self-contamination', () => {
+  const w = 12, h = 6;
+  const buf = new Uint8ClampedArray(w * h * 4);
+  // Intact lineart stripe at x=2, y=1..4 (warm ink) + skin next to it at x=3
+  for (let y = 1; y <= 4; y++) {
+    const iInk = (y * w + 2) * 4;
+    buf.set([72, 48, 44, 255], iInk);
+    const iSkin = (y * w + 3) * 4;
+    buf.set([240, 198, 176, 255], iSkin);
+  }
+  const frozen = buf.slice();
+  // Stamp onto transparent gap at x=7, y=2 with offset dx=-5 (samples x=2) at partial opacity 0.5
+  const b1 = applyBrushDab(buf, w, h, {
+    x: 7, y: 2, radius: 0.6, opacity: 0.5, hardness: 1, mode: 'clone',
+    source: frozen, cloneOffsetX: -5, cloneOffsetY: 0,
+  });
+  assert.ok(b1);
+  const dst1 = Array.from(buf.subarray((2 * w + 7) * 4, (2 * w + 7) * 4 + 4));
+  // Straight RGB must match intact ink verbatim (zero dark halo from transparent 0,0,0), alpha ~128
+  assert.deepEqual(dst1.slice(0, 3), [72, 48, 44]);
+  assert.ok(dst1[3] >= 126 && dst1[3] <= 129, `expected ~128 alpha, got ${dst1[3]}`);
+
+  // Full-opacity clone of skin at x=8, y=2 (offset -5 -> samples x=3)
+  applyBrushDab(buf, w, h, {
+    x: 8, y: 2, radius: 0.6, opacity: 1, hardness: 1, mode: 'clone',
+    source: frozen, cloneOffsetX: -5, cloneOffsetY: 0,
+  });
+  assert.deepEqual(Array.from(buf.subarray((2 * w + 8) * 4, (2 * w + 8) * 4 + 4)), [240, 198, 176, 255]);
+
+  // Out-of-bounds source (offset -50) safely skips without throwing or mutating destination
+  const before = buf.slice();
+  applyBrushDab(buf, w, h, {
+    x: 8, y: 2, radius: 1, opacity: 1, hardness: 1, mode: 'clone',
+    source: frozen, cloneOffsetX: -50, cloneOffsetY: 0,
+  });
+  assert.deepEqual(buf, before);
+});
+
+test('alpha edge cleanup removes low-alpha haze specks while preserving core art and anti-aliased RGB', () => {
+  const w = 6, h = 2;
+  const buf = new Uint8ClampedArray(w * h * 4);
+  // (0,0): stray white halo speck (alpha=30) -> wiped to 0,0,0,0
+  buf.set([252, 250, 255, 30], 0);
+  // (1,0): mid-low dirty fringe (alpha=96, RGB=180,120,100) -> alpha reduced, RGB preserved verbatim
+  buf.set([180, 120, 100, 96], 4);
+  // (2,0): healthy anti-aliased high-alpha edge (alpha=180 >= 148) -> completely untouched
+  buf.set([90, 62, 58, 180], 8);
+  // (3,0): solid core lineart (alpha=255) -> completely untouched
+  buf.set([55, 40, 42, 255], 12);
+
+  applyBrushDab(buf, w, h, {
+    x: 1.5, y: 0, radius: 3, opacity: 1, hardness: 1, mode: 'alphaClean', alphaCutoff: 148,
+  });
+
+  assert.deepEqual(Array.from(buf.subarray(0, 4)), [0, 0, 0, 0]);
+  assert.deepEqual(Array.from(buf.subarray(4, 7)), [180, 120, 100]);
+  assert.ok(buf[7] > 0 && buf[7] < 96, `expected trimmed alpha in (0, 96), got ${buf[7]}`);
+  assert.deepEqual(Array.from(buf.subarray(8, 12)), [90, 62, 58, 180]);
+  assert.deepEqual(Array.from(buf.subarray(12, 16)), [55, 40, 42, 255]);
+});
+
 test('editor UI has bilingual labels and no HTML injection sinks', async () => {
   const src = await readFile(new URL('../public/live2d/pixel-editor.mjs', import.meta.url), 'utf8');
   assert.doesNotMatch(src, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);

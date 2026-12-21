@@ -95,6 +95,8 @@ export const LIVE2D_STUDIO_I18N = Object.freeze({
   pixelBrush: { zh: '画笔', en: 'Brush' },
   pixelEraser: { zh: '橡皮擦', en: 'Eraser' },
   pixelPicker: { zh: '吸管', en: 'Eyedropper' },
+  pixelClone: { zh: '仿制图章', en: 'Clone Stamp' },
+  pixelAlphaClean: { zh: '边缘清理', en: 'Alpha Clean' },
   pixelBlur: { zh: '柔化', en: 'Blur' },
   pixelSmudge: { zh: '涂抹', en: 'Smudge' },
   pixelUndo: { zh: '↶ 撤销', en: '↶ Undo' },
@@ -107,8 +109,12 @@ export const LIVE2D_STUDIO_I18N = Object.freeze({
   pixelHard: { zh: '硬边', en: 'Hard' },
   pixelColor: { zh: '颜色', en: 'Color' },
   pixelHelp: {
-    zh: '滚轮缩放 · 空格加左键或中键拖动平移 · Alt 加左键取色 · 按住 C 对比原图',
-    en: 'Wheel to zoom · Space + drag or middle drag to pan · Alt + click to sample · Hold C for original',
+    zh: '滚轮缩放 · 空格加左键或中键拖动平移 · Alt 加左键取色（仿制图章下设为采样点）· 按住 C 对比原图',
+    en: 'Wheel to zoom · Space + drag or middle drag to pan · Alt + click to sample color (or Clone source) · Hold C for original',
+  },
+  pixelCloneHint: {
+    zh: '仿制图章：请先按住 Alt + 左键点击完好纹理设置采样源点，再拖动修补。',
+    en: 'Clone Stamp: Hold Alt + click intact texture to set a source point first, then drag to repair.',
   },
   pixelDark: { zh: '深暗', en: 'Dark' },
   pixelLight: { zh: '亮灰', en: 'Light gray' },
