@@ -1461,7 +1461,7 @@ export function initViewport2D(hooks = {}) {
 
   const pixelEditor = createLayerPixelEditorModal({
     tr,
-    onApply({ layerId, canvas: editedCanvas, pngBytes }) {
+    async onApply({ layerId, canvas: editedCanvas, pngBytes }) {
       if (!activeBundle || !renderer?.updateLayerTexture(layerId, editedCanvas)) {
         throw new Error(studioText('pixelUnavailable'));
       }
@@ -1473,7 +1473,20 @@ export function initViewport2D(hooks = {}) {
         const { x, y } = lastPickPoint;
         renderPickOverlay(renderer.pickLayersAtCanvasPoint(x, y), lastPickPoint);
       }
-      notify(studioText(userLoadedCustom ? 'pixelStandalone' : 'pixelApplied'), 4200);
+      if (userLoadedCustom) {
+        notify(studioText('pixelStandalone'), 4200);
+        return;
+      }
+      saveRigTweaksBtn.disabled = true;
+      try {
+        const saved = await saveRigTweaksToProject({ silent: true });
+        notify(studioText(saved ? 'pixelSaved' : 'pixelApplied'), 4200);
+      } catch (error) {
+        console.warn('[viewport-2d] Auto-save after pixel retouch failed:', error);
+        notify(studioText('pixelSaveFailed') + (error?.message ? ' ' + error.message : ''), 4800);
+      } finally {
+        saveRigTweaksBtn.disabled = false;
+      }
     },
     onDownload({ layerId, blob }) {
       const name = String(layerId).replace(/[^\p{L}\p{N}_-]+/gu, '_').slice(0, 80);
