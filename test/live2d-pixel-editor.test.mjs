@@ -480,6 +480,26 @@ test('alphaClean removes tinted light-pink fringe outside dark wine-red lineart 
   assert.deepEqual(Array.from(buf.subarray((4 * w + 10) * 4, (4 * w + 10) * 4 + 4)), [246, 178, 196, 255]);
 });
 
+test('alphaClean replaces semi-transparent white outer fringe RGB with adjacent dark wine-red lineart', () => {
+  const w = 8, h = 5;
+  const buf = new Uint8ClampedArray(w * h * 4);
+  const setPx = (x, y, rgba) => buf.set(rgba, (y * w + x) * 4);
+  // x=0..1 transparent, x=2 semi-transparent pure white fringe (alpha=100 < 148, rgb=250), x=3..4 dark burgundy lineart
+  for (let y = 1; y <= 3; y++) {
+    setPx(2, y, [250, 250, 250, 100]);
+    setPx(3, y, [118, 26, 44, 255]);
+    setPx(4, y, [118, 26, 44, 255]);
+  }
+  applyBrushDab(buf, w, h, { x: 2, y: 2, radius: 1.5, opacity: 1, hardness: 1, mode: 'alphaClean' });
+
+  const px = Array.from(buf.subarray((2 * w + 2) * 4, (2 * w + 2) * 4 + 4));
+  // RGB must become dark wine-red C_edge (never leave bright 250,250,250 gray speck!), and alpha trimmed below 100
+  assert.deepEqual(px.slice(0, 3), [118, 26, 44]);
+  assert.ok(px[3] > 0 && px[3] < 50, `expected trimmed semi-transparent alpha in (0, 50), got ${px[3]}`);
+  // Adjacent dark lineart untouched
+  assert.deepEqual(Array.from(buf.subarray((2 * w + 3) * 4, (2 * w + 3) * 4 + 4)), [118, 26, 44, 255]);
+});
+
 test('editor UI has bilingual labels and no HTML injection sinks', async () => {
   const src = await readFile(new URL('../public/live2d/pixel-editor.mjs', import.meta.url), 'utf8');
   assert.doesNotMatch(src, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);

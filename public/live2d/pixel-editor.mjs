@@ -181,28 +181,14 @@ export function applyBrushDab(rgba, width, height, {
           }
         }
         if (!isOuterEdge) continue;
-        if (ca < cutoff) {
-          const ratio = ca / cutoff;
-          const remove = clamp(weight * (1.28 - ratio * 0.92), 0, 1);
-          const nextA = Math.round(ca * (1 - remove));
-          if (nextA === ca) continue;
-          if (dabWeight && dabWeight.length === width * height) dabWeight[pidx] = wByte;
-          if (!nextA) {
-            rgba[i] = rgba[i + 1] = rgba[i + 2] = rgba[i + 3] = 0;
-          } else {
-            rgba[i] = cr;
-            rgba[i + 1] = cg;
-            rgba[i + 2] = cb;
-            rgba[i + 3] = nextA;
-          }
-        } else {
-          const lum = 0.299 * cr + 0.587 * cg + 0.114 * cb;
-          const sat = Math.max(cr, cg, cb) - Math.min(cr, cg, cb);
-          const neutralFringe = lum > 140 && sat < 48;
-          const tintedFringe = !neutralFringe && lum > 150 && sat < 85;
-          if (!neutralFringe && !tintedFringe) continue;
+        const lum = 0.299 * cr + 0.587 * cg + 0.114 * cb;
+        const sat = Math.max(cr, cg, cb) - Math.min(cr, cg, cb);
+        const neutralFringe = lum > 140 && sat < 48;
+        const tintedFringe = !neutralFringe && lum > 150 && sat < 85;
+        let er = 0, eg = 0, eb = 0, hasEdge = false;
+        if (neutralFringe || tintedFringe) {
           const minDarkDelta = tintedFringe ? 60 : 24;
-          let er = 0, eg = 0, eb = 0, wSum = 0;
+          let wSum = 0;
           for (let ny = ny0; ny <= ny1; ny++) {
             const dy2 = (ny - py) * (ny - py);
             const rowOff = (ny - sy) * stride;
@@ -225,23 +211,34 @@ export function applyBrushDab(rgba, width, height, {
               wSum += nw;
             }
           }
-          if (wSum <= 0) continue;
-          er /= wSum;
-          eg /= wSum;
-          eb /= wSum;
+          if (wSum > 0) {
+            er /= wSum;
+            eg /= wSum;
+            eb /= wSum;
+            hasEdge = true;
+          }
+        }
+        let outA = ca;
+        if (ca < cutoff) {
+          const ratio = ca / cutoff;
+          const remove = clamp(weight * (1.28 - ratio * 0.92), 0, 1);
+          outA = Math.round(ca * (1 - remove));
+          if (outA === ca && !hasEdge) continue;
+        } else {
+          if (!hasEdge) continue;
           const lumEdge = 0.299 * er + 0.587 * eg + 0.114 * eb;
           const cov = clamp((255 - lum) / Math.max(32, 255 - lumEdge), 0, 1);
           const targetA = Math.round(ca * cov);
-          const outA = Math.round(ca * (1 - weight) + targetA * weight);
-          if (dabWeight && dabWeight.length === width * height) dabWeight[pidx] = wByte;
-          if (outA <= 0) {
-            rgba[i] = rgba[i + 1] = rgba[i + 2] = rgba[i + 3] = 0;
-          } else {
-            rgba[i] = Math.round(cr * (1 - weight) + er * weight);
-            rgba[i + 1] = Math.round(cg * (1 - weight) + eg * weight);
-            rgba[i + 2] = Math.round(cb * (1 - weight) + eb * weight);
-            rgba[i + 3] = outA;
-          }
+          outA = Math.round(ca * (1 - weight) + targetA * weight);
+        }
+        if (dabWeight && dabWeight.length === width * height) dabWeight[pidx] = wByte;
+        if (outA <= 0) {
+          rgba[i] = rgba[i + 1] = rgba[i + 2] = rgba[i + 3] = 0;
+        } else {
+          rgba[i] = hasEdge ? Math.round(cr * (1 - weight) + er * weight) : cr;
+          rgba[i + 1] = hasEdge ? Math.round(cg * (1 - weight) + eg * weight) : cg;
+          rgba[i + 2] = hasEdge ? Math.round(cb * (1 - weight) + eb * weight) : cb;
+          rgba[i + 3] = outA;
         }
       } else {
         if (!alpha) continue;
