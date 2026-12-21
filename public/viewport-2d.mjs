@@ -3,7 +3,7 @@
 // multi-view optical-flow head morphing, offline MediaPipe Face Landmarker, Web Audio formant lipsync,
 // transparent Animated WebP / Sprite Sheet / WebM / PNG exporters, ZIP import, and built-in demo mascot.
 
-import { unzipSync } from './vendor/fflate.module.js';
+import { unzipSync, zipSync } from './vendor/fflate.module.js';
 import { LIVE2D_STUDIO_I18N, onLocaleChange, tr } from './i18n.mjs';
 import { packProject, sha256 } from './mgem-project.mjs';
 import { connectedLive2DRigNode, ensureNodeGraph, registerGraphDocument } from './node-graph.mjs';
@@ -16,6 +16,7 @@ import {
 import { PhysicsSolver } from './live2d/physics-solver.mjs';
 import { HEAD_VIEW_NAMES, MultiViewHeadMorph } from './live2d/head-morph.mjs';
 import { WebGL2Live2DRenderer } from './live2d/renderer-webgl2.mjs';
+import { createLayerPixelEditorModal } from './live2d/pixel-editor.mjs';
 import { FaceTracker } from './live2d/face-tracker.mjs';
 import { AudioLipSync } from './live2d/audio-lipsync.mjs';
 import {
@@ -30,6 +31,11 @@ import { buildMascotEmbedHtml } from './live2d/mascot-embed-template.mjs';
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
+
+function studioText(key) {
+  const { zh, en } = LIVE2D_STUDIO_I18N[key];
+  return tr(zh, en);
+}
 
 export async function requestPsd2LiveInstall(file = null) {
   if (file && (!/^[a-zA-Z0-9][a-zA-Z0-9._+-]*\.(?:zip|tar\.gz|tgz)$/i.test(file.name) ||
@@ -213,6 +219,7 @@ async function unpackKinetic2DZipBundle(input, label = 'Imported ZIP') {
  */
 async function decodeRigFromFilesMap(rig, files, baseDir = '', meta = {}) {
   const layerImages = new Map();
+  const layerPathById = new Map();
   const layers = Array.isArray(rig?.layers) ? rig.layers : [];
 
   await Promise.all(
@@ -225,6 +232,7 @@ async function decodeRigFromFilesMap(rig, files, baseDir = '', meta = {}) {
       try {
         const img = await bytesToImage(hit.bytes, guessMime(hit.key));
         layerImages.set(layer.id, img);
+        layerPathById.set(layer.id, hit.key);
       } catch (err) {
         console.warn(`[viewport-2d] Failed to decode layer "${layer.id}" (${layer.src}):`, err);
       }
@@ -341,6 +349,7 @@ async function decodeRigFromFilesMap(rig, files, baseDir = '', meta = {}) {
   return {
     rig,
     layerImages,
+    layerPathById,
     headMorph,
     headMorphImages,
     normalMapImage,
@@ -364,6 +373,7 @@ function findProjectLive2DSource(project, files) {
   const nodeById = new Map(nodes.map(n => [n.id, n]));
   const collectUpstreamLayerHints = rigNode => {
     const layerPathById = new Map();
+    const layerVersions = [];
     const viewPathByKey = {};
     let normalMapPath = '';
     let specularMaskPath = '';
@@ -379,11 +389,13 @@ function findProjectLive2DSource(project, files) {
       : nodes.filter(n => n.type === 'live2d_layers');
     for (const ln of sources) {
       const ld = ln.data || {};
-      const list = Array.isArray(ld.layers) ? ld.layers : [];
+      const list = Array.isArray(ld.layers) ? ld.layers :
+        Object.entries(ld.layers || {}).map(([id, item]) => ({ id, ...item }));
       for (const item of list) {
         const resolved = item?.doc?.path || item?.path || item?.src || '';
         if (item?.id && resolved) {
           layerPathById.set(item.id, resolved);
+          layerVersions.push([item.id, resolved, item.doc?.sha256 || item.sha256 || '']);
         }
       }
       if (!headMorphFallbackPath && ld.multiView?.headMorphDoc?.path) {
@@ -420,7 +432,8 @@ function findProjectLive2DSource(project, files) {
       const hfFallback = ['lighting/hair_flow.png', 'hair_flow.png'].find(p => Boolean(lookupFileBytes(files, p, '')));
       if (hfFallback) hairFlowMapPath = hfFallback;
     }
-    return { layerPathById, viewPathByKey, normalMapPath, specularMaskPath, depthMapPath, hairFlowMapPath, headMorphFallbackPath };
+    return { layerPathById, layerStamp: JSON.stringify(layerVersions), viewPathByKey, normalMapPath,
+      specularMaskPath, depthMapPath, hairFlowMapPath, headMorphFallbackPath };
   };
 
   // 1. Prefer activeLive2DRigNodeId (or first live2d_rig node) with registered rigDoc / rig / rigFile
@@ -457,7 +470,7 @@ function findProjectLive2DSource(project, files) {
         return {
           kind: 'rig_file',
           nodeId: node.id,
-          stamp: `${node.id}:${rigRef.sha256 || rigRef.path}:${d.headMorphDoc?.sha256 || headMorphPath}:${hints.normalMapPath}:${depthMapPath}:${hairFlowMapPath}:${d.completedStamp || ''}`,
+          stamp: `${node.id}:${rigRef.sha256 || rigRef.path}:${d.headMorphDoc?.sha256 || headMorphPath}:${hints.normalMapPath}:${depthMapPath}:${hairFlowMapPath}:${d.completedStamp || ''}:${hints.layerStamp}`,
           rigPath: rigRef.path,
           rigBytes: bytes,
           headMorphPath,
@@ -476,7 +489,7 @@ function findProjectLive2DSource(project, files) {
       return {
         kind: 'rig_inline',
         nodeId: node.id,
-        stamp: `${node.id}:inline:${d.completedStamp || d.rigDoc.layers.length}:${depthMapPath}:${hairFlowMapPath}`,
+        stamp: `${node.id}:inline:${d.completedStamp || d.rigDoc.layers.length}:${depthMapPath}:${hairFlowMapPath}:${hints.layerStamp}`,
         rig: d.rigDoc,
         baseDir: d.baseDir || '',
         headMorphPath,
@@ -494,7 +507,7 @@ function findProjectLive2DSource(project, files) {
       return {
         kind: 'rig_inline',
         nodeId: node.id,
-        stamp: `${node.id}:rig:${d.completedStamp || d.rig.layers.length}:${depthMapPath}:${hairFlowMapPath}`,
+        stamp: `${node.id}:rig:${d.completedStamp || d.rig.layers.length}:${depthMapPath}:${hairFlowMapPath}:${hints.layerStamp}`,
         rig: d.rig,
         baseDir: d.baseDir || '',
         headMorphPath,
@@ -572,7 +585,7 @@ function findProjectLive2DSource(project, files) {
       return {
         kind: 'rig_inline',
         nodeId: node.id,
-        stamp: `${node.id}:layers:${valid.map(v => v.sha256 || v.path || v.src).join(',')}`,
+        stamp: `${node.id}:layers:${valid.map(v => v.doc?.sha256 || v.sha256 || v.doc?.path || v.path || v.src).join(',')}`,
         rig: synthRig,
         baseDir: '',
         audit: auditRigDocument(synthRig),
@@ -582,6 +595,127 @@ function findProjectLive2DSource(project, files) {
   }
 
   return null;
+}
+
+// Stage every digest before mutating the project. Only replace the exact document
+// used by the decoder, never a basename match from a different character.
+export async function writeRigEdits({ project, files, source, rig, editedLayerPngs, isCurrent = () => true }) {
+  const conflict = () => { throw new Error(studioText('pixelConflict')); };
+  if (!project || !(files instanceof Map) || !source || source.projectId !== project.id) conflict();
+  const nodes = project.nodeGraph?.nodes || [];
+  const node = nodes.find(n => n.id === source.nodeId);
+  if (!node || !['live2d_rig', 'live2d_layers'].includes(node.type)) conflict();
+  const layers = new Map(rig.layers.map(layer => [layer.id, layer]));
+  const changes = new Map();
+  const byId = new Map();
+  const baseDir = source.baseDir || dirnameOf(source.rigPath);
+  for (const [id, bytes] of editedLayerPngs) {
+    const layer = layers.get(id);
+    const rel = layer?.src || layer?.path;
+    let path = source.layerPathById?.get(id);
+    if (!path && isSafeRelativeAssetPath(rel)) {
+      const joined = joinRelPath(baseDir, rel);
+      path = files.has(joined) ? joined : normalizeRelPath(rel);
+    }
+    if (!layer || !isSafeRelativeAssetPath(path) || !files.has(path) ||
+        path === source.rigPath || changes.has(path) || !bytes?.byteLength) conflict();
+    const change = { path, bytes, previous: files.get(path) };
+    changes.set(path, change);
+    byId.set(id, change);
+  }
+
+  let rigRef;
+  if (node.type === 'live2d_rig') {
+    const bytes = enc.encode(JSON.stringify(rig, null, 2));
+    if (source.rigPath) {
+      const path = source.rigPath;
+      if (!isSafeRelativeAssetPath(path) || !files.has(path)) conflict();
+      changes.set(path, { path, bytes, previous: files.get(path) });
+    } else {
+      // Stage an inline rig's first registered file without touching live documents yet.
+      rigRef = await registerGraphDocument({}, new Map(), 'rig.json', bytes, `live2d-rig-${node.id}`);
+      changes.set(rigRef.path, { path: rigRef.path, bytes, digest: rigRef.sha256 });
+    }
+  }
+  await Promise.all([...changes.values()].map(async change => {
+    change.digest ??= await sha256(change.bytes);
+  }));
+  const current = findProjectLive2DSource(project, files);
+  if (!isCurrent() || current?.nodeId !== node.id || (source.stamp && source.stamp !== current.stamp) ||
+      (current.rigPath || '') !== (source.rigPath || '') ||
+      [...changes.values()].some(c => files.get(c.path) !== c.previous)) conflict();
+
+  project.documents ??= [];
+  for (const { path, bytes, digest } of changes.values()) {
+    files.set(path, bytes);
+    const docs = project.documents.filter(d => d.path === path);
+    if (!docs.length) project.documents.push({ path, sha256: digest });
+    for (const doc of docs) doc.sha256 = digest;
+  }
+  if (node.type === 'live2d_rig') {
+    const data = node.data;
+    if (rigRef) data.rigDoc = rigRef;
+    // The project's pruning pass retains the canonical rigDoc reference.
+    data.rigDoc ??= data.rigFile || data.rigJson;
+    for (const ref of [data.rigDoc, data.rigFile, data.rigJson]) {
+      if (ref?.path && ref.path === source.rigPath) ref.sha256 = changes.get(ref.path).digest;
+    }
+    if (data.rig && typeof data.rig === 'object') data.rig = structuredClone(rig);
+  }
+  // Only resolve relative references on this rig's input nodes. Two characters
+  // can use identical layer IDs and relative filenames in the same graph.
+  const inputs = new Set((project.nodeGraph.edges || [])
+    .filter(e => (e.toNode || e.to) === node.id)
+    .map(e => e.fromNode || e.from)
+    .filter(id => nodes.some(n => n.id === id && n.type === 'live2d_layers')));
+  for (const ln of nodes) {
+    if (ln.type !== 'live2d_layers') continue;
+    const upstream = ln === node || (node.type === 'live2d_rig' && (!inputs.size || inputs.has(ln.id)));
+    const list = ln.data?.layers || [];
+    for (const [key, item] of Object.entries(list)) {
+      if (!item || typeof item !== 'object') continue;
+      const id = item.id || (Array.isArray(list) ? 'layer_' + key : key);
+      const ref = item.doc?.path || item.path || item.src;
+      const byLayer = byId.get(id);
+      const relativeMatch = upstream && ref && byLayer && (byLayer.path === joinRelPath(baseDir, ref) ||
+        current.layerPathById?.get(id) === ref);
+      const change = changes.get(ref) || (relativeMatch && byLayer);
+      if (change && change.path !== source.rigPath && change.path !== rigRef?.path) {
+        if (!item.doc || typeof item.doc !== 'object') item.doc = {};
+        item.doc.path = change.path;
+        item.doc.sha256 = change.digest;
+        if ('sha256' in item) item.sha256 = change.digest;
+      }
+      // A layers-only preview has no rig document. Keep its controls on the source layer.
+      if (ln === node && layers.has(id)) {
+        const { depth, pivot, zIndex } = layers.get(id);
+        Object.assign(item, { depth, pivot: { ...pivot }, zIndex });
+      }
+    }
+  }
+  return findProjectLive2DSource(project, files);
+}
+
+function downloadStandaloneChanges(rig, edits) {
+  const safeName = String(rig.name || 'avatar').replace(/[\\/:*?"<>|\x00-\x1f\s]+/g, '_').slice(0, 48) || 'avatar';
+  const rigBytes = enc.encode(JSON.stringify(rig, null, 2));
+  if (!edits.size) {
+    downloadBlob(new Blob([rigBytes], { type: 'application/json' }), safeName + '-rig-tweaked.json');
+    return;
+  }
+  // One browser download for all edited layers. Keep safe rig-relative PNG names.
+  const entries = Object.create(null);
+  entries['rig.json'] = rigBytes;
+  let index = 0;
+  for (const [id, png] of edits) {
+    const src = rig.layers.find(l => l.id === id)?.src;
+    let path = isSafeRelativeAssetPath(src) ? normalizeRelPath(src) : '';
+    if (!/\.png$/i.test(path) || /[:*?"<>|]/.test(path) || entries[path]) {
+      do { path = 'layers/edited-' + (++index) + '.png'; } while (entries[path]);
+    }
+    entries[path] = png;
+  }
+  downloadBlob(new Blob([zipSync(entries, { level: 0 })], { type: 'application/zip' }), safeName + '-edits.zip');
 }
 
 export function initViewport2D(hooks = {}) {
@@ -883,6 +1017,7 @@ export function initViewport2D(hooks = {}) {
             <div class="vp2d-layer-editor-fields" id="vp2dLayerEditorFields" hidden>
               <div class="vp2d-layer-editor-head">
                 <span id="vp2dLayerEditName" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">--</span>
+                <button type="button" class="vp2d-btn sm vp2d-pixel-open" id="vp2dEditPixelsBtn" data-i18n-2d="pixelOpen"></button>
                 <button type="button" class="vp2d-btn sm" id="vp2dLayerEditResetBtn" data-i18n-2d="layerResetOne"></button>
               </div>
               <label class="vp2d-slider-row" style="grid-template-columns:62px 1fr 40px">
@@ -952,6 +1087,7 @@ export function initViewport2D(hooks = {}) {
   const pickCloseBtn = root.querySelector('#vp2dPickCloseBtn');
   const pickCoord = root.querySelector('#vp2dPickCoord');
   const pickList = root.querySelector('#vp2dPickList');
+  let lastPickPoint = null;
   const orbitHint = root.querySelector('#vp2dOrbitHint');
   const camPreview = root.querySelector('#vp2dCamPreview');
   const camVideo = root.querySelector('#vp2dCamVideo');
@@ -1030,6 +1166,13 @@ export function initViewport2D(hooks = {}) {
   const resetCamBtn = root.querySelector('#vp2dResetCamBtn');
 
   const paramsAccordion = root.querySelector('#vp2dParamsAccordion');
+  const layersAccordion = root.querySelector('#vp2dLayersAccordion');
+  const layerEditor = root.querySelector('#vp2dLayerEditor');
+  for (const panel of [paramsAccordion, layersAccordion]) {
+    panel.addEventListener('toggle', () => {
+      if (panel.open) panel.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    });
+  }
   const paramsContainer = root.querySelector('#vp2dParamsContainer');
   const resetParamsBtn = root.querySelector('#vp2dResetParamsBtn');
   const layersSummaryLabel = root.querySelector('#vp2dLayersSummaryLabel');
@@ -1110,6 +1253,9 @@ export function initViewport2D(hooks = {}) {
   let exporting = false;
   let selectedLayerId = null;
   let rigTweaksDirty = false;
+  const editedLayerPngs = new Map();
+  let editRevision = 0;
+  let syncRevision = 0;
   let layerOrigSnapshot = new Map(); // layerId -> { depth, pivot: {x,y}, zIndex }
   let soloLayerId = null;
   const tempLayerOpacities = new Map();
@@ -1195,6 +1341,7 @@ export function initViewport2D(hooks = {}) {
     layerPivotY: [LIVE2D_STUDIO_I18N.layerPivotY.zh, LIVE2D_STUDIO_I18N.layerPivotY.en],
     layerZIndex: [LIVE2D_STUDIO_I18N.layerZIndex.zh, LIVE2D_STUDIO_I18N.layerZIndex.en],
     layerResetOne: [LIVE2D_STUDIO_I18N.layerResetOne.zh, LIVE2D_STUDIO_I18N.layerResetOne.en],
+    pixelOpen: [LIVE2D_STUDIO_I18N.pixelOpen.zh, LIVE2D_STUDIO_I18N.pixelOpen.en],
     btnSaveRigTweaks: [LIVE2D_STUDIO_I18N.btnSaveRigTweaks.zh, LIVE2D_STUDIO_I18N.btnSaveRigTweaks.en],
     btnReset: ['重置', 'Reset'],
     btnStop: ['停止', 'Stop'],
@@ -1236,6 +1383,8 @@ export function initViewport2D(hooks = {}) {
     }
     updateLightingUI();
     updateCharacterSummaryUI();
+    refreshSaveLabel();
+    pixelEditor.refreshLabels();
   }
 
   function setStatus(text, isWarn = false) {
@@ -1298,9 +1447,65 @@ export function initViewport2D(hooks = {}) {
     layersSummaryLabel.textContent = tr(`📚 图层显隐与微调 (${layerCount})`, `📚 Layers & Tweaks (${layerCount})`);
   }
 
+  function refreshSaveLabel() {
+    saveRigTweaksBtn.textContent = studioText(editedLayerPngs.size
+      ? (userLoadedCustom ? 'pixelExport' : 'pixelSave') : 'btnSaveRigTweaks');
+  }
+
   function markRigTweaksDirty(dirty = true) {
+    editRevision++;
     rigTweaksDirty = Boolean(dirty);
     saveRigTweaksBtn.classList.toggle('amber', rigTweaksDirty);
+    refreshSaveLabel();
+  }
+
+  const pixelEditor = createLayerPixelEditorModal({
+    tr,
+    onApply({ layerId, canvas: editedCanvas, pngBytes }) {
+      if (!activeBundle || !renderer?.updateLayerTexture(layerId, editedCanvas)) {
+        throw new Error(studioText('pixelUnavailable'));
+      }
+      activeBundle.layerImages.set(layerId, editedCanvas);
+      editedLayerPngs.set(layerId, pngBytes);
+      markRigTweaksDirty(true);
+      renderer.render(currentParams, { deterministic: deterministicMode });
+      if (lastPickPoint) {
+        const { x, y } = lastPickPoint;
+        renderPickOverlay(renderer.pickLayersAtCanvasPoint(x, y), lastPickPoint);
+      }
+      notify(studioText(userLoadedCustom ? 'pixelStandalone' : 'pixelApplied'), 4200);
+    },
+    onDownload({ layerId, blob }) {
+      const name = String(layerId).replace(/[^\p{L}\p{N}_-]+/gu, '_').slice(0, 80);
+      downloadBlob(blob, (name || 'layer') + '.png');
+    },
+  });
+
+  function openPixelEditor(layerId) {
+    if (destroyed || exporting || pixelEditor.isOpen) return false;
+    const layer = activeBundle?.rig?.layers?.find(l => l.id === layerId);
+    const image = layer && (activeBundle.layerImages.get(layerId) || activeBundle.layerImages.get(layer.src));
+    try {
+      if (image && pixelEditor.open({ layerId, layerName: layer.name || layerId, image })) return true;
+    } catch (error) {
+      console.warn('[viewport-2d] Pixel editor:', error);
+    }
+    notify(studioText('pixelUnavailable'));
+    return false;
+  }
+  root.querySelector('#vp2dEditPixelsBtn').onclick = () => openPixelEditor(selectedLayerId);
+
+  function pixelButton(layerId) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'vp2d-btn sm vp2d-pixel-open';
+    btn.setAttribute('data-i18n-2d', 'pixelOpen');
+    btn.textContent = studioText('pixelOpen');
+    btn.addEventListener('click', ev => {
+      ev.stopPropagation();
+      openPixelEditor(layerId);
+    });
+    return btn;
   }
 
   function refreshLayerEditorUI() {
@@ -1439,7 +1644,7 @@ export function initViewport2D(hooks = {}) {
         eyeBtn.textContent = nextVis ? '👁' : '🚫';
       };
 
-      actions.append(soloBtn, opacityWrap, eyeBtn);
+      actions.append(pixelButton(layer.id), soloBtn, opacityWrap, eyeBtn);
       row.addEventListener('click', ev => {
         if (ev.target && ev.target.closest && ev.target.closest('.vp2d-layer-actions')) return;
         selectedLayerId = layer.id;
@@ -1660,7 +1865,7 @@ export function initViewport2D(hooks = {}) {
     }
   }
 
-  async function loadRigBundle(input) {
+  async function loadRigBundle(input, projectSource = null) {
     if (!renderer) {
       notify(tr('当前浏览器不支持 WebGL2，无法渲染 2.5D 皮套', 'WebGL2 is unavailable in this browser'));
       return;
@@ -1674,17 +1879,18 @@ export function initViewport2D(hooks = {}) {
     ) {
       const label = input.name || 'Imported Kinetic2D ZIP';
       bundle = await unpackKinetic2DZipBundle(input, label);
-      userLoadedCustom = true;
-      activeProjectSource = null;
-    } else if (bundle?.isDemo) {
-      userLoadedCustom = true;
-      activeProjectSource = null;
     }
 
     if (!bundle?.rig || !bundle?.layerImages) {
       throw new Error('Invalid rig bundle passed to loadRigBundle()');
     }
 
+    syncRevision++;
+    pixelEditor.close();
+    editedLayerPngs.clear();
+    activeProjectSource = projectSource;
+    userLoadedCustom = !projectSource;
+    lastProjectStamp = projectSource?.stamp || '';
     activeBundle = bundle;
     selectedLayerId = null;
     markRigTweaksDirty(false);
@@ -2243,85 +2449,38 @@ export function initViewport2D(hooks = {}) {
       if (!silent) notify(tr('当前尚未加载 2.5D 皮套', 'No 2.5D avatar loaded'));
       return false;
     }
-    const safeName = (activeBundle.rig.name || 'avatar')
-      .replace(/[\\/:*?"<>|\x00-\x1f\s]+/g, '_')
-      .slice(0, 48) || 'avatar';
-    const rigBytes = enc.encode(JSON.stringify(activeBundle.rig, null, 2));
-
-    const stateObj = typeof hooks.get === 'function' ? hooks.get() : null;
-    const project = stateObj?.project || null;
-    const files = stateObj?.files || null;
-
-    let savedInProject = false;
-    if (project && files instanceof Map && !userLoadedCustom) {
-      const g = ensureNodeGraph(project);
-      const nodes = g.nodes || [];
-      const rigNode = (activeProjectSource?.nodeId
-        ? nodes.find(n => n.id === activeProjectSource.nodeId && n.type === 'live2d_rig')
-        : null)
-        || connectedLive2DRigNode(g)?.rigNode
-        || nodes.find(n => n.type === 'live2d_rig')
-        || null;
-
-      if (rigNode) {
-        rigNode.data ??= {};
-        const rigPath = activeProjectSource?.rigPath || rigNode.data.rigDoc?.path || rigNode.data.rigFile?.path || '';
-        if (rigPath) {
-          const digest = await sha256(rigBytes);
-          files.set(rigPath, rigBytes);
-          if (rigNode.data.rigDoc && typeof rigNode.data.rigDoc === 'object') {
-            rigNode.data.rigDoc.sha256 = digest;
-          }
-          if (rigNode.data.rigFile && typeof rigNode.data.rigFile === 'object') {
-            rigNode.data.rigFile.sha256 = digest;
-          }
-          const docs = Array.isArray(project.documents) ? project.documents : [];
-          const docRec = docs.find(d => d.path === rigPath);
-          if (docRec) docRec.sha256 = digest;
-          else {
-            project.documents ??= [];
-            project.documents.push({ path: rigPath, sha256: digest });
-          }
-          const updatedFound = findProjectLive2DSource(project, files);
-          if (updatedFound) lastProjectStamp = updatedFound.stamp;
-          savedInProject = true;
-        } else if (typeof registerGraphDocument === 'function') {
-          const newDoc = await registerGraphDocument(project, files, 'rig.json', rigBytes, `live2d-rig-${rigNode.id}`);
-          rigNode.data.rigDoc = newDoc;
-          activeProjectSource = { ...(activeProjectSource || {}), nodeId: rigNode.id, kind: 'rig_file', rigPath: newDoc.path };
-          const updatedFound = findProjectLive2DSource(project, files);
-          if (updatedFound) lastProjectStamp = updatedFound.stamp;
-          savedInProject = true;
-        }
-        if (rigNode.data.rig && typeof rigNode.data.rig === 'object') {
-          rigNode.data.rig = structuredClone(activeBundle.rig);
-          savedInProject = true;
-        }
-      }
-    }
-
-    if (savedInProject) {
+    if (userLoadedCustom) {
+      if (silent) return false;
+      const hasPixels = editedLayerPngs.size > 0;
+      downloadStandaloneChanges(activeBundle.rig, editedLayerPngs);
+      editedLayerPngs.clear();
       markRigTweaksDirty(false);
-      hooks.changed?.();
-      if (!silent) {
-        notify(tr('💾 已将绑骨深度/枢轴/层级微调写回当前项目并触发自动保存！', '💾 Rig depth/pivot/zIndex tweaks saved to project (auto-save triggered)!'), 4200);
-      }
-      return true;
+      notify(hasPixels ? studioText('pixelExported') : tr('已导出更新后的绑骨 JSON。', 'Updated rig JSON exported.'), 4200);
+      return false;
     }
 
+    const { project, files } = hooks.get?.() || {};
+    const source = activeProjectSource;
+    const revision = editRevision;
+    const hasPixels = editedLayerPngs.size > 0;
+    const updated = await writeRigEdits({
+      project, files, source, rig: activeBundle.rig, editedLayerPngs,
+      isCurrent() {
+        const live = hooks.get?.();
+        return !destroyed && activeProjectSource === source && revision === editRevision &&
+          live?.project === project && live.files === files;
+      },
+    });
+    syncRevision++;
+    lastProjectStamp = updated.stamp;
+    activeProjectSource = { ...source, stamp: updated.stamp, kind: updated.kind, rigPath: updated.rigPath || '' };
+    editedLayerPngs.clear();
+    markRigTweaksDirty(false);
+    hooks.changed?.();
     if (!silent) {
-      const blob = new Blob([rigBytes], { type: 'application/json' });
-      downloadBlob(blob, `${safeName}-rig-tweaked.json`);
-      markRigTweaksDirty(false);
-      notify(
-        tr(
-          `当前为独立演示/ZIP 皮套，已下载更新后的 ${safeName}-rig-tweaked.json`,
-          `Standalone/ZIP avatar: downloaded updated ${safeName}-rig-tweaked.json`
-        ),
-        4600
-      );
+      notify(hasPixels ? studioText('pixelSaved') : tr('已将绑骨微调写回项目并触发自动保存。', 'Rig tweaks saved. Autosave triggered.'), 4200);
     }
-    return false;
+    return true;
   }
 
   // --- Event Bindings ---
@@ -3003,7 +3162,16 @@ export function initViewport2D(hooks = {}) {
     rebuildLayerListOnly();
   };
 
-  saveRigTweaksBtn.onclick = () => void saveRigTweaksToProject({ silent: false });
+  saveRigTweaksBtn.onclick = async () => {
+    saveRigTweaksBtn.disabled = true;
+    try {
+      await saveRigTweaksToProject();
+    } catch (error) {
+      notify(studioText('pixelSaveFailed') + ' ' + error.message, 4800);
+    } finally {
+      saveRigTweaksBtn.disabled = false;
+    }
+  };
 
   // Live Layer Depth / Pivot / ZIndex Tweak Controls (instant 60fps feedback)
   const applyLayerTweak = ({ resort = false } = {}) => {
@@ -3062,6 +3230,7 @@ export function initViewport2D(hooks = {}) {
     layer.depth = orig.depth;
     layer.pivot = { x: orig.pivot.x, y: orig.pivot.y };
     layer.zIndex = orig.zIndex;
+    markRigTweaksDirty(true);
     renderer.refreshLayerMetadata();
     rebuildLayerListOnly();
     if (paused || deterministicMode) renderer.render(currentParams);
@@ -3097,6 +3266,7 @@ export function initViewport2D(hooks = {}) {
   });
 
   function hidePickOverlay() {
+    lastPickPoint = null;
     if (!pickOverlay) return;
     pickOverlay.hidden = true;
     if (pickList) pickList.replaceChildren();
@@ -3105,19 +3275,23 @@ export function initViewport2D(hooks = {}) {
 
   function selectLayerFromPick(layerId) {
     if (!layerId || !activeBundle?.rig) return;
+    layersAccordion.open = true;
     selectedLayerId = layerId;
     for (const r of layersContainer.querySelectorAll('.vp2d-layer-row')) {
       r.classList.toggle('selected', r.dataset.layerId === layerId);
     }
     refreshLayerEditorUI();
-    const rowEl = [...layersContainer.querySelectorAll('.vp2d-layer-row')].find(r => r.dataset.layerId === layerId);
-    if (rowEl && typeof rowEl.scrollIntoView === 'function') {
-      rowEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-    }
+    requestAnimationFrame(() => {
+      if (destroyed || !layersAccordion.open || selectedLayerId !== layerId) return;
+      const options = { block: 'nearest', behavior: 'smooth' };
+      layersContainer.querySelector('.vp2d-layer-row.selected')?.scrollIntoView(options);
+      layerEditor.scrollIntoView(options);
+    });
   }
 
   function renderPickOverlay(hits, canvasPt) {
     if (!pickOverlay || !pickList) return;
+    lastPickPoint = canvasPt;
     pickTitle.textContent = tr(LIVE2D_STUDIO_I18N.pickTitle.zh, LIVE2D_STUDIO_I18N.pickTitle.en);
     pickCloseBtn.textContent = tr('✕', '✕');
     pickCloseBtn.title = tr(LIVE2D_STUDIO_I18N.pickClose.zh, LIVE2D_STUDIO_I18N.pickClose.en);
@@ -3149,7 +3323,10 @@ export function initViewport2D(hooks = {}) {
           ev.stopPropagation();
           selectLayerFromPick(hit.layerId);
         });
-        pickList.appendChild(item);
+        const row = document.createElement('div');
+        row.className = 'vp2d-pick-row';
+        row.append(item, pixelButton(hit.layerId));
+        pickList.appendChild(row);
       }
     }
     pickOverlay.hidden = false;
@@ -3201,7 +3378,7 @@ export function initViewport2D(hooks = {}) {
 
   // Also track pointer smoothly anywhere in window while stage is active
   const onWindowPointerMove = ev => {
-    if (paused || destroyed || !activeBundle) return;
+    if (paused || destroyed || !activeBundle || pixelEditor.isOpen) return;
     const rect = stageWrap.getBoundingClientRect();
     if (rect.width < 10 || rect.height < 10) return;
     mouseNormX = clamp(((ev.clientX - rect.left) / rect.width) * 2 - 1, -1.25, 1.25);
@@ -3211,7 +3388,7 @@ export function initViewport2D(hooks = {}) {
 
   // Global keyboard shortcuts (Esc exits OBS clean mode; 1-9 trigger expressions while viewport active)
   const onWindowKeyDown = ev => {
-    if (destroyed) return;
+    if (destroyed || pixelEditor.isOpen) return;
     if (ev.key === 'Escape' && obsCleanMode) {
       setObsCleanMode(false);
       return;
@@ -3250,6 +3427,7 @@ export function initViewport2D(hooks = {}) {
   // --- Sync from MorphoGem .mgem Project ---
   async function syncFromProject() {
     if (destroyed) return;
+    const revision = ++syncRevision;
     const stateObj = typeof hooks.get === 'function' ? hooks.get() : null;
     const project = stateObj?.project || stateObj;
     const files = stateObj?.files || new Map();
@@ -3259,6 +3437,11 @@ export function initViewport2D(hooks = {}) {
       lastProjectStamp = '';
       if (!activeBundle || !userLoadedCustom) {
         if (!userLoadedCustom && activeBundle) {
+          pixelEditor.close();
+          editedLayerPngs.clear();
+          markRigTweaksDirty(false);
+          activeProjectSource = null;
+          hidePickOverlay();
           renderer?.clearRig();
           activeBundle = null;
           updateCharacterSummaryUI();
@@ -3269,12 +3452,12 @@ export function initViewport2D(hooks = {}) {
       return;
     }
 
-    if (found.stamp === lastProjectStamp && activeBundle && !userLoadedCustom) {
+    if (found.stamp === lastProjectStamp && activeBundle && activeProjectSource?.projectId === project.id && !userLoadedCustom) {
       return;
     }
 
     try {
-      let rigObj = found.rig;
+      let rigObj = found.rig && structuredClone(found.rig);
       let baseDir = found.baseDir || '';
       if (found.kind === 'rig_file') {
         rigObj = JSON.parse(dec.decode(found.rigBytes));
@@ -3291,14 +3474,16 @@ export function initViewport2D(hooks = {}) {
         audit: found.audit,
         sourceLabel: found.label,
       });
-      userLoadedCustom = false;
-      activeProjectSource = {
+      if (destroyed || revision !== syncRevision) return;
+      await loadRigBundle(bundle, {
+        projectId: project.id,
+        stamp: found.stamp,
         nodeId: found.nodeId,
         kind: found.kind,
         rigPath: found.rigPath || '',
-      };
-      lastProjectStamp = found.stamp;
-      await loadRigBundle(bundle);
+        baseDir,
+        layerPathById: bundle.layerPathById,
+      });
     } catch (err) {
       console.warn('[viewport-2d] Project sync failed:', err);
       pushCapturedError(err?.message || String(err));
@@ -3318,6 +3503,8 @@ export function initViewport2D(hooks = {}) {
   }
 
   const morphoLive2DApi = {
+    openPixelEditor,
+    hasEditedLayers: () => editedLayerPngs.size > 0,
     get ready() {
       return Boolean(renderer && activeBundle?.rig && renderer.layerEntries.length > 0);
     },
@@ -3642,6 +3829,8 @@ export function initViewport2D(hooks = {}) {
   function destroy() {
     if (destroyed) return;
     destroyed = true;
+    pixelEditor.close();
+    editedLayerPngs.clear();
     pause();
     ro.disconnect();
     unsubLocale();

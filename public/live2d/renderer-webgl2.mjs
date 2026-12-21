@@ -424,21 +424,24 @@ function createProgram(gl, vsSrc, fsSrc) {
 
 function createTextureFromImage(gl, source, { mipmap = true, premultiply = true } = {}) {
   const tex = gl.createTexture();
-  gl.bindTexture(gl.TEXTURE_2D, tex);
-  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, premultiply);
-  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
-  if (mipmap) {
-    gl.generateMipmap(gl.TEXTURE_2D);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-  } else {
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  if (!tex) throw new Error('WebGL2 texture allocation failed');
+  try {
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, premultiply);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+    if (mipmap) gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mipmap ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return tex;
+  } catch (error) {
+    gl.deleteTexture(tex);
+    throw error;
+  } finally {
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
   }
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-  return tex;
 }
 
 function createSolidTexture(gl, r, g, b, a) {
@@ -633,11 +636,24 @@ function applyEyeParallaxToPositions(positions, offset) {
  * Build a compact CPU alpha-only cache for one layer image (gracefully returns null if unavailable).
  */
 function buildLayerAlphaCache(img, budget) {
-  if (typeof document === 'undefined' || !img) return null;
+  if (!img) return null;
   const w = img.naturalWidth || img.videoWidth || img.width || 0;
   const h = img.naturalHeight || img.videoHeight || img.height || 0;
-  if (w < 1 || h < 1 || w * h > Math.min(budget, 16 * 1024 * 1024)) return null;
+  if (w < 1 || h < 1 || w * h > budget) return null;
   try {
+    // Edited canvases are already readable. Copy in strips to avoid allocating
+    // another full RGBA surface on top of the editor's undo history.
+    const source = img.getContext?.('2d');
+    if (source) {
+      const data = new Uint8Array(w * h);
+      const rows = Math.max(1, Math.floor(1024 * 1024 / w));
+      for (let y = 0; y < h; y += rows) {
+        const rgba = source.getImageData(0, y, w, Math.min(rows, h - y)).data;
+        for (let i = y * w, j = 3; j < rgba.length; i++, j += 4) data[i] = rgba[j];
+      }
+      return { width: w, height: h, data };
+    }
+    if (typeof document === 'undefined') return null;
     const canvas = document.createElement('canvas');
     canvas.width = w;
     canvas.height = h;
@@ -1260,7 +1276,7 @@ export class WebGL2Live2DRenderer {
         visible: layer.defaultVisible !== false,
         lastAlpha: 1,
         drawn: false,
-        cpuAlpha: buildLayerAlphaCache(img, alphaBudget),
+        cpuAlpha: buildLayerAlphaCache(img, Math.min(alphaBudget, 16 * 1024 * 1024)),
         lastVisible: false,
         lastMask: null,
       };
@@ -1316,6 +1332,21 @@ export class WebGL2Live2DRenderer {
    */
   loadBundle(bundle) {
     this.loadRig(bundle);
+  }
+
+  /** Replace just the color texture and its pick data. Preserve geometry and live overrides. */
+  updateLayerTexture(layerId, imageSource) {
+    const entry = this.layerById.get(layerId);
+    if (!entry || !imageSource) return false;
+    const gl = this.gl;
+    if (gl.isContextLost?.()) return false;
+    const cpuAlpha = buildLayerAlphaCache(imageSource, 64 * 1024 * 1024);
+    const tex = createTextureFromImage(gl, imageSource, { mipmap: true, premultiply: true });
+    if (entry.tex) gl.deleteTexture(entry.tex);
+    entry.tex = tex;
+    entry.cpuAlpha = cpuAlpha;
+    entry.pixelsEdited = true;
+    return true;
   }
 
   setLayerPreviewOverrides({ soloLayerId, opacityMultipliers } = {}) {
@@ -1836,10 +1867,10 @@ export class WebGL2Live2DRenderer {
     const eyeBallY = Number(paramValues.ParamEyeBallY ?? this.defaults.ParamEyeBallY ?? 0);
     this._eyeLag = stepCatchlightLag(this._eyeLag, eyeBallX, eyeBallY, dt, { deterministic });
     let morphRes = { visible: false, needsComposite: false, passes: [], alpha: 0 };
-    // A baked quad cannot represent an isolated layer, edited baked opacity or per-layer depth.
+    // A pre-baked quad cannot represent new pixels, isolated layers, opacity or per-layer depth.
     const needsLayers = this.soloLayerId || (this.debugChannel === 'depth' && !this.depthTex) ||
       (this.headMorph && this.layerEntries.some(e => this.headMorph.isBakedLayer(e.layer.id) &&
-        (this.hiddenLayers.has(e.layer.id) || this._layerPreviewMultiplier(e.layer.id) !== 1)));
+        (e.pixelsEdited || this.hiddenLayers.has(e.layer.id) || this._layerPreviewMultiplier(e.layer.id) !== 1)));
     if (this.headMorph && this.headMorphGpu && this.enableHeadMorph && !isExploded && !needsLayers) {
       const headBone = bones.get(this.headMorph.boneId)?.world ?? IDENTITY;
       morphRes = this.headMorph.update(angleX, angleY, headBone, true);

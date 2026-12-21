@@ -423,13 +423,25 @@
 /* --- Right Inspector Sidebar --- */
 .vp2d-inspector {
   height: 100%;
+  box-sizing: border-box;
+  min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   background: rgba(13, 20, 36, 0.98);
   border-left: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.18));
   padding: 12px;
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.vp2d-inspector > .vp2d-card,
+.vp2d-inspector > .vp2d-card > *,
+.vp2d-inspector > details.vp2d-accordion,
+.vp2d-inspector > details.vp2d-accordion > *,
+.vp2d-inspector .vp2d-accordion-body > *,
+.vp2d-inspector #vp2dLayersContainer > .vp2d-layer-row {
+  flex-shrink: 0;
 }
 
 .vp2d-card {
@@ -723,6 +735,17 @@ details.vp2d-accordion[open] summary::after {
   overflow-y: auto;
 }
 
+/* Keep the tweak controls in view even when scrolling to the last hit. */
+#vp2dLayersAccordion .vp2d-accordion-body {
+  max-height: none;
+  overflow: visible;
+}
+
+#vp2dLayersContainer {
+  max-height: clamp(118px, 26vh, 260px);
+  overflow-y: auto;
+}
+
 .vp2d-param-group-title {
   font-size: 10.5px;
   font-weight: 700;
@@ -823,6 +846,7 @@ details.vp2d-accordion[open] summary::after {
 
 .vp2d-layer-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
@@ -853,7 +877,8 @@ details.vp2d-accordion[open] summary::after {
   align-items: center;
   gap: 5px;
   min-width: 0;
-  flex: 1;
+  flex: 1 0 100%;
+  max-width: 100%;
 }
 
 .vp2d-layer-badge {
@@ -874,6 +899,10 @@ details.vp2d-accordion[open] summary::after {
 }
 
 .vp2d-layer-tag {
+  max-width: 35%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 9.5px;
   padding: 1px 5px;
   border-radius: 4px;
@@ -896,8 +925,16 @@ details.vp2d-accordion[open] summary::after {
 .vp2d-layer-actions {
   display: inline-flex;
   align-items: center;
+  width: 100%;
+  justify-content: space-between;
   gap: 4px;
   flex-shrink: 0;
+}
+
+.vp2d-layer-editor-head .vp2d-btn,
+.vp2d-pixel-open {
+  flex: none;
+  white-space: nowrap;
 }
 
 .vp2d-solo-btn {
@@ -1006,6 +1043,13 @@ details.vp2d-accordion[open] summary::after {
   min-height: 0;
 }
 
+.vp2d-pick-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px;
+  align-items: center;
+}
+
 .vp2d-pick-item {
   display: flex;
   flex-direction: column;
@@ -1036,6 +1080,8 @@ details.vp2d-accordion[open] summary::after {
 }
 
 .vp2d-pick-item-sub {
+  overflow-wrap: anywhere;
+  max-width: 100%;
   font-family: ui-monospace, Consolas, monospace;
   font-size: 9.5px;
   color: #94a3b8;
@@ -1045,6 +1091,130 @@ details.vp2d-accordion[open] summary::after {
   color: #94a3b8;
   line-height: 1.5;
 }
+
+/* Native modal isolates editor shortcuts and focus from the node canvas. */
+dialog.vp2d-pixel-dialog {
+  width: min(1100px, 96vw);
+  height: min(860px, 94vh);
+  max-width: 96vw;
+  max-height: 94vh;
+  margin: auto;
+  padding: 14px;
+  box-sizing: border-box;
+  background: #101a2c;
+  color: #e2e8f0;
+  border: 1px solid #374964;
+  border-radius: 15px;
+  box-shadow: 0 24px 80px #0009;
+  font: 12px/1.4 system-ui, sans-serif;
+  color-scheme: dark;
+  overscroll-behavior: contain;
+}
+
+.vp2d-pixel-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.vp2d-pixel-dialog::backdrop { background: #030711bf; }
+.vp2d-pixel-bar {
+  display: flex;
+  flex: none;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.vp2d-pixel-bar strong { color: #bae6fd; font-size: 15px; }
+.vp2d-pixel-name {
+  flex: 1;
+  min-width: 60px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin: 0 6px;
+}
+
+.vp2d-pixel-spacer { flex: 1; }
+.vp2d-pixel-metric {
+  min-width: 5ch;
+  font: 11px ui-monospace, monospace;
+  text-align: right;
+  color: #bae6fd;
+}
+
+.vp2d-pixel-options { gap: 8px; }
+.vp2d-pixel-field, .vp2d-pixel-swatch {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vp2d-pixel-field { flex: 1 0 168px; }
+.vp2d-pixel-field input {
+  min-width: 60px;
+  width: 60px;
+  flex: 1;
+  accent-color: #38bdf8;
+}
+
+.vp2d-pixel-swatch input {
+  width: 40px;
+  height: 26px;
+  border: 1px solid #526581;
+  border-radius: 5px;
+  padding: 1px 3px;
+  background: #172135;
+  cursor: pointer;
+}
+
+.vp2d-pixel-stage {
+  flex: 1 0 140px;
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+  border-radius: 8px;
+  outline: 1px solid #394860;
+}
+
+.vp2d-pixel-stage[data-background="dark"] { background: #1E2228; }
+.vp2d-pixel-stage[data-background="light"] { background: #9EABAD; }
+.vp2d-pixel-stage[data-background="checker"] {
+  background: repeating-conic-gradient(#556271 0 25%, #728090 0 50%) 0 0 / 22px 22px;
+}
+
+.vp2d-pixel-stage canvas {
+  position: absolute;
+  left: 0;
+  top: 0;
+  max-width: none;
+  max-height: none;
+  width: auto;
+  height: auto;
+  transform-origin: top left;
+  pointer-events: none;
+  outline: 1px solid #a2ddff55;
+}
+
+.vp2d-pixel-stage.comparing { outline: 2px solid #67e8f9; }
+.vp2d-pixel-ring {
+  box-sizing: border-box;
+  position: absolute;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  border: 1px solid white;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px #111a;
+}
+
+.vp2d-pixel-help { color: #b3c3db; font-size: 11px; }
+.vp2d-pixel-error { color: #fecaca; overflow-wrap: anywhere; }
+.vp2d-pixel-error:empty { display: none; }
+.vp2d-pixel-dialog[aria-busy="true"] { cursor: progress; }
+.vp2d-pixel-dialog .vp2d-btn:focus-visible { outline: 2px solid #7dd3fc; }
 
 .vp2d-debug-group .vp2d-tool-btn.active-debug {
   background: rgba(168, 85, 247, 0.28);
