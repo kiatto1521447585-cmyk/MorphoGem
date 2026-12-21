@@ -388,6 +388,60 @@ test('alpha edge cleanup removes low-alpha haze specks while preserving core art
   assert.deepEqual(Array.from(buf.subarray(12, 16)), [55, 40, 42, 255]);
 });
 
+test('alphaClean dehalos high-opacity outer white fringe via White-to-Alpha while protecting interior white art & multi-dab strokes', () => {
+  // 12x9 patch:
+  // - x=0..1: transparent (alpha=0)
+  // - x=2: high-opacity light-gray/white outer fringe adjacent to dark outline (alpha=240, RGB=[185,185,185] on y=2..4; pure white [255,255,255,255] on y=5)
+  // - x=3..4: dark ink outline C_edge = [40, 32, 36, 255]
+  // - x=5..10: solid interior white stripe [252, 252, 252, 255] (x=7..8 is >=3px away from all alpha==0!)
+  // - x=11: transparent (alpha=0) -> x=10 is genuine outer white cuff edge with NO darker C_edge neighbor!
+  const w = 12, h = 9;
+  const buf = new Uint8ClampedArray(w * h * 4);
+  const setPx = (x, y, rgba) => buf.set(rgba, (y * w + x) * 4);
+  for (let y = 1; y <= 7; y++) {
+    setPx(2, y, y === 5 ? [255, 255, 255, 255] : [185, 185, 185, 240]);
+    setPx(3, y, [40, 32, 36, 255]);
+    setPx(4, y, [40, 32, 36, 255]);
+    for (let x = 5; x <= 10; x++) setPx(x, y, [252, 252, 252, 255]);
+  }
+  const frozen = buf.slice();
+  const dabWeight = new Uint8Array(w * h);
+
+  // Sweep two overlapping dabs along the entire patch (simulating continuous mouse drag at opacity=1)
+  applyBrushDab(buf, w, h, {
+    x: 5, y: 4, radius: 6, opacity: 1, hardness: 1, mode: 'alphaClean', source: frozen, dabWeight,
+  });
+  applyBrushDab(buf, w, h, {
+    x: 6, y: 4, radius: 6, opacity: 1, hardness: 1, mode: 'alphaClean', source: frozen, dabWeight,
+  });
+
+  // 1. High-opacity light-gray outer fringe (2,4) became silky dark-ink antialiased edge (RGB=C_edge, alpha ~ 76)
+  const dehaloed = Array.from(buf.subarray((4 * w + 2) * 4, (4 * w + 2) * 4 + 4));
+  const lumEdge = 0.299 * 40 + 0.587 * 32 + 0.114 * 36;
+  const expectedA = Math.round(240 * ((255 - 185) / (255 - lumEdge)));
+  assert.deepEqual(dehaloed.slice(0, 3), [40, 32, 36]);
+  assert.ok(Math.abs(dehaloed[3] - expectedA) <= 2, `expected smooth AA alpha ~${expectedA}, got ${dehaloed[3]}`);
+
+  // 2. Pure white outer speck (2,5) next to dark outline wiped cleanly to 0,0,0,0
+  assert.deepEqual(Array.from(buf.subarray((5 * w + 2) * 4, (5 * w + 2) * 4 + 4)), [0, 0, 0, 0]);
+
+  // 3. Dark ink lineart (3,4) completely untouched
+  assert.deepEqual(Array.from(buf.subarray((4 * w + 3) * 4, (4 * w + 3) * 4 + 4)), [40, 32, 36, 255]);
+
+  // 4. Interior solid white stripe (7,4) completely untouched (not adjacent to alpha==0)
+  assert.deepEqual(Array.from(buf.subarray((4 * w + 7) * 4, (4 * w + 7) * 4 + 4)), [252, 252, 252, 255]);
+
+  // 5. Genuine white outer cuff edge (10,4) with no darker neighbor completely untouched
+  assert.deepEqual(Array.from(buf.subarray((4 * w + 10) * 4, (4 * w + 10) * 4 + 4)), [252, 252, 252, 255]);
+
+  // 6. Partial opacity (0.5) blends progressively between original fringe and target White-to-Alpha
+  const half = frozen.slice();
+  applyBrushDab(half, w, h, { x: 2, y: 4, radius: 0.6, opacity: 0.5, hardness: 1, mode: 'alphaClean' });
+  const hPx = Array.from(half.subarray((4 * w + 2) * 4, (4 * w + 2) * 4 + 4));
+  assert.ok(hPx[0] > 40 && hPx[0] < 185, `expected blended R in (40,185), got ${hPx[0]}`);
+  assert.ok(hPx[3] > expectedA && hPx[3] < 240, `expected blended A in (${expectedA},240), got ${hPx[3]}`);
+});
+
 test('editor UI has bilingual labels and no HTML injection sinks', async () => {
   const src = await readFile(new URL('../public/live2d/pixel-editor.mjs', import.meta.url), 'utf8');
   assert.doesNotMatch(src, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);

@@ -64,6 +64,7 @@ function channels(color) {
 export function applyBrushDab(rgba, width, height, {
   x, y, radius = 8, opacity = 1, hardness = 1, mode = 'brush', color = [0, 0, 0],
   dx = 0, dy = 0, source = null, cloneOffsetX = 0, cloneOffsetY = 0, alphaCutoff = 148,
+  dabWeight = null,
 } = {}) {
   checkBuffer(rgba, width, height);
   if (![x, y, radius, opacity, hardness, dx, dy].every(Number.isFinite) ||
@@ -79,7 +80,7 @@ export function applyBrushDab(rgba, width, height, {
   const strength = unit(opacity) * unit((pigment?.[3] ?? 255) / 255);
   const core = unit(hardness) * radius;
   const cutoff = clamp(Number.isFinite(alphaCutoff) ? alphaCutoff : 148, 16, 250);
-  let samples, sx, sy, stride, dragX = 0, dragY = 0;
+  let samples, sx = 0, sy = 0, stride = width * 4, dragX = 0, dragY = 0;
   let cloneSrc = null;
   if (mode === 'clone') {
     if (source) {
@@ -89,24 +90,32 @@ export function applyBrushDab(rgba, width, height, {
       cloneSrc = rgba.slice();
     }
   }
-  if (repair) {
-    if (mode === 'smudge') {
-      const dist = Math.hypot(dx, dy);
-      if (dist) {
-        const drag = clamp(dist, 1, Math.max(1, radius * 0.7));
-        dragX = Math.round(dx / dist * drag);
-        dragY = Math.round(dy / dist * drag);
+  if (repair || mode === 'alphaClean') {
+    if (mode === 'alphaClean' && source) {
+      checkBuffer(source, width, height);
+      samples = source;
+      sx = 0;
+      sy = 0;
+      stride = width * 4;
+    } else {
+      if (mode === 'smudge') {
+        const dist = Math.hypot(dx, dy);
+        if (dist) {
+          const drag = clamp(dist, 1, Math.max(1, radius * 0.7));
+          dragX = Math.round(dx / dist * drag);
+          dragY = Math.round(dy / dist * drag);
+        }
       }
-    }
-    const pad = Math.max(1, Math.abs(dragX), Math.abs(dragY));
-    sx = Math.max(0, left - pad);
-    sy = Math.max(0, top - pad);
-    stride = (Math.min(width, right + pad + 1) - sx) * 4;
-    const rows = Math.min(height, bottom + pad + 1) - sy;
-    samples = new Uint8ClampedArray(stride * rows);
-    for (let j = 0; j < rows; j++) {
-      const start = ((sy + j) * width + sx) * 4;
-      samples.set(rgba.subarray(start, start + stride), j * stride);
+      const pad = mode === 'alphaClean' ? 2 : Math.max(1, Math.abs(dragX), Math.abs(dragY));
+      sx = Math.max(0, left - pad);
+      sy = Math.max(0, top - pad);
+      stride = (Math.min(width, right + pad + 1) - sx) * 4;
+      const rows = Math.min(height, bottom + pad + 1) - sy;
+      samples = new Uint8ClampedArray(stride * rows);
+      for (let j = 0; j < rows; j++) {
+        const start = ((sy + j) * width + sx) * 4;
+        samples.set(rgba.subarray(start, start + stride), j * stride);
+      }
     }
   }
   let touched = false;
@@ -145,14 +154,91 @@ export function applyBrushDab(rgba, width, height, {
           rgba[i + 3] = Math.round(outA);
         }
       } else if (mode === 'alphaClean') {
-        // Clean only low-alpha fringe / haze specks; preserve opaque core & surviving anti-aliased RGB intact.
-        if (!alpha || alpha >= cutoff) continue;
-        const ratio = alpha / cutoff;
-        const remove = clamp(weight * (1.28 - ratio * 0.92), 0, 1);
-        const nextA = Math.round(alpha * (1 - remove));
-        if (nextA === alpha) continue;
-        rgba[i + 3] = nextA;
-        if (!nextA) rgba[i] = rgba[i + 1] = rgba[i + 2] = 0;
+        // Two-in-one outer-edge cleaner: only affects pixels within 2px of transparency (alpha == 0),
+        // protecting interior white stripes/highlights; wipes low-alpha debris (< cutoff) and
+        // converts bright white/gray outer-edge halos via White-to-Alpha against darker inner lineart.
+        const pidx = py * width + px;
+        const wByte = Math.round(weight * 255);
+        if (dabWeight && dabWeight.length === width * height) {
+          if (wByte <= dabWeight[pidx]) continue;
+        }
+        const curOff = (py - sy) * stride + (px - sx) * 4;
+        const cr = samples[curOff], cg = samples[curOff + 1], cb = samples[curOff + 2], ca = samples[curOff + 3];
+        if (!ca) continue;
+        let isOuterEdge = false;
+        const ny0 = Math.max(0, py - 2), ny1 = Math.min(height - 1, py + 2);
+        const nx0 = Math.max(0, px - 2), nx1 = Math.min(width - 1, px + 2);
+        for (let ny = ny0; ny <= ny1 && !isOuterEdge; ny++) {
+          const dy2 = (ny - py) * (ny - py);
+          const rowOff = (ny - sy) * stride;
+          for (let nx = nx0; nx <= nx1; nx++) {
+            const nd2 = dy2 + (nx - px) * (nx - px);
+            if (!nd2 || nd2 > 4) continue;
+            if (samples[rowOff + (nx - sx) * 4 + 3] === 0) {
+              isOuterEdge = true;
+              break;
+            }
+          }
+        }
+        if (!isOuterEdge) continue;
+        if (ca < cutoff) {
+          const ratio = ca / cutoff;
+          const remove = clamp(weight * (1.28 - ratio * 0.92), 0, 1);
+          const nextA = Math.round(ca * (1 - remove));
+          if (nextA === ca) continue;
+          if (dabWeight && dabWeight.length === width * height) dabWeight[pidx] = wByte;
+          if (!nextA) {
+            rgba[i] = rgba[i + 1] = rgba[i + 2] = rgba[i + 3] = 0;
+          } else {
+            rgba[i] = cr;
+            rgba[i + 1] = cg;
+            rgba[i + 2] = cb;
+            rgba[i + 3] = nextA;
+          }
+        } else {
+          const lum = 0.299 * cr + 0.587 * cg + 0.114 * cb;
+          const sat = Math.max(cr, cg, cb) - Math.min(cr, cg, cb);
+          if (lum <= 140 || sat >= 48) continue;
+          let er = 0, eg = 0, eb = 0, wSum = 0;
+          for (let ny = ny0; ny <= ny1; ny++) {
+            const dy2 = (ny - py) * (ny - py);
+            const rowOff = (ny - sy) * stride;
+            for (let nx = nx0; nx <= nx1; nx++) {
+              const nd2 = dy2 + (nx - px) * (nx - px);
+              if (!nd2 || nd2 > 4) continue;
+              const nOff = rowOff + (nx - sx) * 4;
+              const na = samples[nOff + 3];
+              if (na < 180) continue;
+              const nr = samples[nOff], ng = samples[nOff + 1], nb = samples[nOff + 2];
+              const nLum = 0.299 * nr + 0.587 * ng + 0.114 * nb;
+              if (nLum >= lum - 24) continue;
+              const nSat = Math.max(nr, ng, nb) - Math.min(nr, ng, nb);
+              if (nLum > 140 && nSat < 48) continue;
+              const nw = (na / 255) * (lum - nLum) / nd2;
+              er += nr * nw;
+              eg += ng * nw;
+              eb += nb * nw;
+              wSum += nw;
+            }
+          }
+          if (wSum <= 0) continue;
+          er /= wSum;
+          eg /= wSum;
+          eb /= wSum;
+          const lumEdge = 0.299 * er + 0.587 * eg + 0.114 * eb;
+          const cov = clamp((255 - lum) / Math.max(32, 255 - lumEdge), 0, 1);
+          const targetA = Math.round(ca * cov);
+          const outA = Math.round(ca * (1 - weight) + targetA * weight);
+          if (dabWeight && dabWeight.length === width * height) dabWeight[pidx] = wByte;
+          if (outA <= 0) {
+            rgba[i] = rgba[i + 1] = rgba[i + 2] = rgba[i + 3] = 0;
+          } else {
+            rgba[i] = Math.round(cr * (1 - weight) + er * weight);
+            rgba[i + 1] = Math.round(cg * (1 - weight) + eg * weight);
+            rgba[i + 2] = Math.round(cb * (1 - weight) + eb * weight);
+            rgba[i + 3] = outA;
+          }
+        }
       } else {
         if (!alpha) continue;
         // A stationary repair dab softens; moving smudge samples behind the cursor.
@@ -562,17 +648,22 @@ export function createLayerPixelEditorModal({ tr = translate, onApply, onClose, 
         gesture = { id: ev.pointerId, kind: 'pan', last: p };
       } else {
         const startPt = toImage(p);
-        const cloneExtra = mode === 'clone'
+        const extra = mode === 'clone'
           ? {
             source: working.data.slice(),
             cloneOffsetX: cloneOrigin.x - startPt.x,
             cloneOffsetY: cloneOrigin.y - startPt.y,
           }
-          : null;
+          : mode === 'alphaClean'
+            ? {
+              source: working.data.slice(),
+              dabWeight: new Uint8Array(width * height),
+            }
+            : null;
         gesture = {
           id: ev.pointerId, kind: 'paint', last: startPt,
           brush: { mode, radius: Number(size.value) / 2, opacity: Number(opacity.value) / 100,
-            hardness: Number(hardness.value) / 100, color: channels(color.value), ...(cloneExtra || {}) },
+            hardness: Number(hardness.value) / 100, color: channels(color.value), ...(extra || {}) },
         };
         message.textContent = '';
         paint(gesture.last, true);
