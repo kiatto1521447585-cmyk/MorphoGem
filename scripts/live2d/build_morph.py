@@ -180,6 +180,7 @@ def compute_flow(
     residual_clamp: float,
     allow_scipy: bool = True,
     tps_only: bool = False,
+    tps_smoothing: float = 0.75,
 ) -> tuple[np.ndarray, str]:
     """Compute displacement field in `src` coords: pixel p in `src` moves to `p + flow(p)` in `dst`.
 
@@ -201,10 +202,11 @@ def compute_flow(
             pd = np.array([tuple(p) for p in lm_dst] + corners, dtype=np.float64)
             disp = pd - ps
             grid = np.stack([xx.ravel(), yy.ravel()], axis=1).astype(np.float64)
+            smooth_val = max(0.0, float(tps_smoothing))
 
             def tps(pts: np.ndarray, vals: np.ndarray) -> np.ndarray:
                 return (
-                    RBFInterpolator(pts, vals, kernel="thin_plate_spline", smoothing=4.0)(grid)
+                    RBFInterpolator(pts, vals, kernel="thin_plate_spline", smoothing=smooth_val)(grid)
                     .reshape(h, w)
                     .astype(np.float32)
                 )
@@ -312,6 +314,123 @@ def warp_rgba(rgba: np.ndarray, flow: np.ndarray, t: float) -> np.ndarray:
     )
 
 
+def build_ear_verify_strip(
+    front_rgba: np.ndarray,
+    cardinal_mids: dict[str, np.ndarray],
+    target_width: int,
+    front_landmarks: list | None = None,
+    zoom: int = 3,
+) -> tuple[np.ndarray | None, list[str]]:
+    """Render a 4-way (left/right/up/down) 50%-blend 3x double-ear close-up inspection strip.
+
+    Exposes ear/cheek double-image ghosting at 50/50 mid-turn and mid-nod poses directly inside
+    `export/_<prefix>_morph_verify.png`.
+    """
+    dirs = [d for d in ("left", "right", "up", "down") if d in cardinal_mids]
+    if not dirs:
+        return None, []
+
+    bh, bw = front_rgba.shape[:2]
+    ys, xs = np.where(front_rgba[:, :, 3] >= 16)
+    if len(xs) > 0:
+        fx0, fx1 = int(xs.min()), int(xs.max()) + 1
+        fy0, fy1 = int(ys.min()), int(ys.max()) + 1
+    else:
+        fx0, fy0, fx1, fy1 = 0, 0, bw, bh
+    fw = max(1, fx1 - fx0)
+    fh = max(1, fy1 - fy0)
+
+    n_slots = len(dirs)
+    total_w = max(int(target_width), n_slots * 24)
+    slot_w = max(24, total_w // n_slots)
+    z = max(1, int(zoom))
+
+    # Size each ear crop so both ears fit side-by-side at true 3x zoom whenever slot width permits.
+    max_ear_w_for_z = max(4, (slot_w - 14) // (2 * z))
+    ear_w = min(bw, max(6, min(max_ear_w_for_z, int(round(fw * 0.22)))))
+    ear_h = min(bh, max(8, int(round(fh * 0.36))))
+
+    lx_c = fx0 + int(round(fw * 0.08))
+    rx_c = fx1 - int(round(fw * 0.08))
+    ly_c = fy0 + int(round(fh * 0.52))
+    ry_c = ly_c
+
+    if front_landmarks and len(front_landmarks) >= 4:
+        pts = np.asarray(front_landmarks, dtype=np.float64)
+        if pts.ndim == 2 and pts.shape[1] >= 2:
+            y_ok = (pts[:, 1] >= fy0 + fh * 0.22) & (pts[:, 1] <= fy0 + fh * 0.82)
+            left_pts = pts[y_ok & (pts[:, 0] <= fx0 + fw * 0.26)]
+            right_pts = pts[y_ok & (pts[:, 0] >= fx1 - fw * 0.26)]
+            if len(left_pts) >= 2:
+                lx_c = int(round(float(np.median(left_pts[:, 0]))))
+                ly_c = int(round(float(np.median(left_pts[:, 1]))))
+            if len(right_pts) >= 2:
+                rx_c = int(round(float(np.median(right_pts[:, 0]))))
+                ry_c = int(round(float(np.median(right_pts[:, 1]))))
+
+    def _clamp_box(cx: int, cy: int) -> tuple[int, int]:
+        x0 = max(0, min(bw - ear_w, cx - ear_w // 2))
+        y0 = max(0, min(bh - ear_h, cy - ear_h // 2))
+        return x0, y0
+
+    lx0, ly0 = _clamp_box(lx_c, ly_c)
+    rx0, ry0 = _clamp_box(rx_c, ry_c)
+
+    zoom_w = ear_w * z
+    zoom_h = ear_h * z
+    gap = 4
+    if 2 * zoom_w + gap + 8 > slot_w:
+        scale = max(0.1, (slot_w - gap - 8) / float(2 * ear_w))
+        zoom_w = max(2, int(round(ear_w * scale)))
+        zoom_h = max(2, int(round(ear_h * scale)))
+
+    banner_h = 26
+    label_h = 20
+    pad_y = 8
+    strip_h = banner_h + label_h + zoom_h + pad_y * 2
+    strip = np.full((strip_h, total_w, 3), (18, 22, 32), dtype=np.uint8)
+    strip[:banner_h, :] = (26, 33, 48)
+    strip[banner_h - 1 : banner_h, :] = (56, 72, 102)
+
+    title = f"50% Blend Double-Ear {z}x Verify Strip: " + " / ".join(d.upper() for d in dirs)
+    cv2.putText(strip, title, (10, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (226, 232, 240), 1, cv2.LINE_AA)
+
+    for idx, d in enumerate(dirs):
+        sx = idx * slot_w
+        if idx > 0:
+            strip[banner_h:, sx : sx + 1] = (52, 66, 92)
+        mid_bg = on_background(cardinal_mids[d])
+        l_crop = mid_bg[ly0 : ly0 + ear_h, lx0 : lx0 + ear_w]
+        r_crop = mid_bg[ry0 : ry0 + ear_h, rx0 : rx0 + ear_w]
+        l_up = cv2.resize(l_crop, (zoom_w, zoom_h), interpolation=cv2.INTER_NEAREST)
+        r_up = cv2.resize(r_crop, (zoom_w, zoom_h), interpolation=cv2.INTER_NEAREST)
+
+        pair_w = zoom_w * 2 + gap
+        px0 = sx + max(2, (slot_w - pair_w) // 2)
+        py0 = banner_h + label_h + pad_y
+        label = f"{d.upper()} 50% (L|R {z}x)"
+        cv2.putText(
+            strip,
+            label,
+            (sx + 8, banner_h + 15),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.40,
+            (148, 197, 255),
+            1,
+            cv2.LINE_AA,
+        )
+        if px0 + zoom_w <= total_w and py0 + zoom_h <= strip_h:
+            strip[py0 : py0 + zoom_h, px0 : px0 + zoom_w] = l_up
+        rx_dst = px0 + zoom_w + gap
+        if rx_dst + zoom_w <= total_w and py0 + zoom_h <= strip_h:
+            strip[py0 : py0 + zoom_h, rx_dst : rx_dst + zoom_w] = r_up
+        div_x = px0 + zoom_w + gap // 2
+        if 0 <= div_x < total_w:
+            strip[py0 : py0 + zoom_h, div_x : min(total_w, div_x + 1)] = (72, 88, 118)
+
+    return strip, dirs
+
+
 def _collect_views(args: argparse.Namespace, char_dir: Path) -> dict[str, Path]:
     views: dict[str, Path] = {}
     if args.views:
@@ -386,6 +505,12 @@ def main() -> int:
         action="store_true",
         help="Use pure C-infinity TPS displacement only (skip DIS residual overlay) when landmarks + SciPy exist",
     )
+    ap.add_argument(
+        "--tps-smoothing",
+        type=float,
+        default=0.75,
+        help="TPS RBFInterpolator smoothing when --landmarks is supplied (default 0.75; lower e.g. 0.25 locks tight ear/jaw contours)",
+    )
     ap.add_argument("--bg-threshold", type=int, default=244, help="White background threshold (default 244)")
     ap.add_argument("--prefix", default="head", help="Output file prefix (default head -> head_morph.json)")
     ap.add_argument("--update-rig", action="store_true", help="Write rig.json multiViewHead path")
@@ -406,6 +531,10 @@ def main() -> int:
     missing = [f"{k}={p}" for k, p in views.items() if not p.exists()]
     if missing:
         print(json.dumps({"ok": False, "error": f"missing view images: {missing}"}, ensure_ascii=False))
+        return 1
+
+    if not np.isfinite(args.tps_smoothing) or args.tps_smoothing < 0.0:
+        print(json.dumps({"ok": False, "error": "--tps-smoothing must be a finite number >= 0"}, ensure_ascii=False))
         return 1
 
     baked_layers = [s.strip() for s in args.baked.split(",") if s.strip()]
@@ -469,6 +598,7 @@ def main() -> int:
     front = cut["front"]
     view_data: dict = {}
     verify_rows: list[np.ndarray] = []
+    cardinal_mids: dict[str, np.ndarray] = {}
     stats: dict = {}
     sampled_fwd: dict[str, list[float]] = {}
     for name, target in cut.items():
@@ -484,6 +614,7 @@ def main() -> int:
             args.residual_clamp,
             allow_scipy=scipy_available,
             tps_only=tps_only_effective,
+            tps_smoothing=args.tps_smoothing,
         )
         rev, _ = compute_flow(
             target,
@@ -494,6 +625,7 @@ def main() -> int:
             args.residual_clamp,
             allow_scipy=scipy_available,
             tps_only=tps_only_effective,
+            tps_smoothing=args.tps_smoothing,
         )
         fwd_grid = sample_grid(fwd, cols, rows)
         sampled_fwd[name] = fwd_grid
@@ -504,6 +636,8 @@ def main() -> int:
         }
         mid = warp_rgba(front, fwd, 0.5).astype(np.float32) * 0.5 + warp_rgba(target, rev, 0.5).astype(np.float32) * 0.5
         mid_u8 = np.clip(mid, 0, 255).astype(np.uint8)
+        if name in ("left", "right", "up", "down"):
+            cardinal_mids[name] = mid_u8
         err = float(np.abs(to_gray(warp_rgba(front, fwd, 1.0)).astype(np.float32) - to_gray(target)).mean())
         metrics = compute_grid_metrics(fwd_grid, cols, rows, bbox[2], bbox[3])
         if metrics["minJacobianDet"] <= 0:
@@ -539,10 +673,22 @@ def main() -> int:
                 print(f"WARNING: {msg}", file=sys.stderr)
 
     sheet_path: str | None = None
+    ear_strip_dirs: list[str] = []
     if not args.no_verify_sheet and verify_rows:
+        strip_w = int(verify_rows[0].shape[1])
+        ear_strip, ear_strip_dirs = build_ear_verify_strip(
+            front,
+            cardinal_mids,
+            strip_w,
+            front_landmarks=landmarks.get("front"),
+            zoom=3,
+        )
+        all_rows = list(verify_rows)
+        if ear_strip is not None and ear_strip.shape[1] == strip_w:
+            all_rows.append(ear_strip)
         sp = char_dir / "export" / f"_{args.prefix}_morph_verify.png"
         sp.parent.mkdir(parents=True, exist_ok=True)
-        Image.fromarray(np.vstack(verify_rows)).save(str(sp), format="PNG")
+        Image.fromarray(np.vstack(all_rows)).save(str(sp), format="PNG")
         sheet_path = str(sp)
 
     x0, y0, bw, bh = bbox
@@ -574,10 +720,16 @@ def main() -> int:
                 "bbox": bundle["bbox"],
                 "sizeKB": round(bundle_path.stat().st_size / 1024.0, 1),
                 "grid": [cols, rows],
+                "tpsSmoothing": float(args.tps_smoothing),
                 "scipyAvailable": scipy_available,
                 "warnings": warnings,
                 "views": stats,
                 "diagonals": diagonals,
+                **(
+                    {"earVerifyStrip": {"directions": ear_strip_dirs, "zoom": 3, "includedInVerifySheet": True}}
+                    if sheet_path and ear_strip_dirs
+                    else {}
+                ),
                 **({"verifySheet": sheet_path} if sheet_path else {}),
             },
             indent=2,

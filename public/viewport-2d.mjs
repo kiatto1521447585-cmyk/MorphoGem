@@ -242,6 +242,8 @@ async function decodeRigFromFilesMap(rig, files, baseDir = '', meta = {}) {
   // Optional Multi-View Head Morph (head_morph.json)
   let headMorph = null;
   let headMorphImages = null;
+  let headMorphPath = '';
+  const headMorphViewPathByKey = new Map();
   const hmRel = meta.headMorphPath || rig.multiViewHead || '';
   const hmHit = hmRel ? lookupFileBytes(files, hmRel, baseDir) : lookupFileBytes(files, 'head_morph.json', baseDir);
   if (hmHit) {
@@ -255,7 +257,10 @@ async function decodeRigFromFilesMap(rig, files, baseDir = '', meta = {}) {
       const frontHit = (frontExplicit ? lookupFileBytes(files, frontExplicit, baseDir) : null)
         || lookupFileBytes(files, hmData.frontSrc, hmDir)
         || lookupFileBytes(files, hmData.frontSrc, baseDir);
-      if (frontHit) viewImgs.front = await bytesToImage(frontHit.bytes, guessMime(frontHit.key));
+      if (frontHit) {
+        viewImgs.front = await bytesToImage(frontHit.bytes, guessMime(frontHit.key));
+        headMorphViewPathByKey.set('front', frontHit.key);
+      }
       let loadedExtraCount = 0;
       for (const vn of HEAD_VIEW_NAMES) {
         const src = hmData.views?.[vn]?.src;
@@ -264,6 +269,7 @@ async function decodeRigFromFilesMap(rig, files, baseDir = '', meta = {}) {
           || (src ? (lookupFileBytes(files, src, hmDir) || lookupFileBytes(files, src, baseDir)) : null);
         if (hit) {
           viewImgs[vn] = await bytesToImage(hit.bytes, guessMime(hit.key));
+          headMorphViewPathByKey.set(vn, hit.key);
           loadedExtraCount++;
         } else if (viewImgs.front) {
           viewImgs[vn] = viewImgs.front;
@@ -272,6 +278,7 @@ async function decodeRigFromFilesMap(rig, files, baseDir = '', meta = {}) {
       if (viewImgs.front && loadedExtraCount > 0) {
         headMorph = hmInstance;
         headMorphImages = viewImgs;
+        headMorphPath = hmHit.key;
       }
     } catch (err) {
       console.warn('[viewport-2d] Skipped invalid head_morph.json:', err);
@@ -352,6 +359,8 @@ async function decodeRigFromFilesMap(rig, files, baseDir = '', meta = {}) {
     layerPathById,
     headMorph,
     headMorphImages,
+    headMorphPath,
+    headMorphViewPathByKey,
     normalMapImage,
     specularMaskImage,
     depthMapImage,
@@ -375,6 +384,7 @@ function findProjectLive2DSource(project, files) {
     const layerPathById = new Map();
     const layerVersions = [];
     const viewPathByKey = {};
+    const viewVersions = [];
     let normalMapPath = '';
     let specularMaskPath = '';
     let depthMapPath = '';
@@ -404,7 +414,10 @@ function findProjectLive2DSource(project, files) {
       if (ld.multiView?.viewDocs && typeof ld.multiView.viewDocs === 'object') {
         for (const [vk, vDoc] of Object.entries(ld.multiView.viewDocs)) {
           const vp = typeof vDoc === 'string' ? vDoc : (vDoc?.path || '');
-          if (vp && !viewPathByKey[vk]) viewPathByKey[vk] = vp;
+          if (vp && !viewPathByKey[vk]) {
+            viewPathByKey[vk] = vp;
+            viewVersions.push([vk, vp, typeof vDoc === 'object' ? (vDoc?.sha256 || '') : '']);
+          }
         }
       }
       const normRef = ld.lighting?.normalDoc || ld.lighting?.normalMap;
@@ -432,7 +445,10 @@ function findProjectLive2DSource(project, files) {
       const hfFallback = ['lighting/hair_flow.png', 'hair_flow.png'].find(p => Boolean(lookupFileBytes(files, p, '')));
       if (hfFallback) hairFlowMapPath = hfFallback;
     }
-    return { layerPathById, layerStamp: JSON.stringify(layerVersions), viewPathByKey, normalMapPath,
+    const layerStamp = viewVersions.length
+      ? `${JSON.stringify(layerVersions)}|views:${JSON.stringify(viewVersions)}`
+      : JSON.stringify(layerVersions);
+    return { layerPathById, layerStamp, viewPathByKey, normalMapPath,
       specularMaskPath, depthMapPath, hairFlowMapPath, headMorphFallbackPath };
   };
 
@@ -599,7 +615,16 @@ function findProjectLive2DSource(project, files) {
 
 // Stage every digest before mutating the project. Only replace the exact document
 // used by the decoder, never a basename match from a different character.
-export async function writeRigEdits({ project, files, source, rig, editedLayerPngs, isCurrent = () => true }) {
+export async function writeRigEdits({
+  project,
+  files,
+  source,
+  rig,
+  editedLayerPngs = new Map(),
+  editedHeadMorphPngs = new Map(),
+  headMorphData = null,
+  isCurrent = () => true,
+}) {
   const conflict = () => { throw new Error(studioText('pixelConflict')); };
   if (!project || !(files instanceof Map) || !source || source.projectId !== project.id) conflict();
   const nodes = project.nodeGraph?.nodes || [];
@@ -608,6 +633,7 @@ export async function writeRigEdits({ project, files, source, rig, editedLayerPn
   const layers = new Map(rig.layers.map(layer => [layer.id, layer]));
   const changes = new Map();
   const byId = new Map();
+  const viewByKey = new Map();
   const baseDir = source.baseDir || dirnameOf(source.rigPath);
   for (const [id, bytes] of editedLayerPngs) {
     const layer = layers.get(id);
@@ -622,6 +648,35 @@ export async function writeRigEdits({ project, files, source, rig, editedLayerPn
     const change = { path, bytes, previous: files.get(path) };
     changes.set(path, change);
     byId.set(id, change);
+  }
+
+  const validHeadViews = new Set(['front', ...HEAD_VIEW_NAMES]);
+  let parsedHm = headMorphData;
+  const hmPath = source.headMorphPath || '';
+  const hmDir = hmPath ? dirnameOf(hmPath) : baseDir;
+  if (editedHeadMorphPngs.size && !parsedHm) {
+    const hmRel = hmPath || rig.multiViewHead || '';
+    const hmHit = hmRel ? lookupFileBytes(files, hmRel, baseDir) : null;
+    if (hmHit) {
+      try { parsedHm = JSON.parse(dec.decode(hmHit.bytes)); } catch { parsedHm = null; }
+    }
+  }
+  for (const [viewName, bytes] of editedHeadMorphPngs) {
+    if (!validHeadViews.has(viewName)) conflict();
+    let path = source.headMorphViewPathByKey?.get?.(viewName) || source.viewPathByKey?.[viewName] || '';
+    if (!path && parsedHm) {
+      const rel = viewName === 'front' ? parsedHm.frontSrc : parsedHm.views?.[viewName]?.src;
+      if (isSafeRelativeAssetPath(rel)) {
+        const joinedHm = joinRelPath(hmDir, rel);
+        const joinedBase = joinRelPath(baseDir, rel);
+        path = files.has(joinedHm) ? joinedHm : (files.has(joinedBase) ? joinedBase : normalizeRelPath(rel));
+      }
+    }
+    if (!isSafeRelativeAssetPath(path) || !files.has(path) ||
+        path === source.rigPath || changes.has(path) || !bytes?.byteLength) conflict();
+    const change = { path, bytes, previous: files.get(path) };
+    changes.set(path, change);
+    viewByKey.set(viewName, change);
   }
 
   let rigRef;
@@ -692,18 +747,34 @@ export async function writeRigEdits({ project, files, source, rig, editedLayerPn
         Object.assign(item, { depth, pivot: { ...pivot }, zIndex });
       }
     }
+    if (viewByKey.size && ln.data?.multiView?.viewDocs && typeof ln.data.multiView.viewDocs === 'object') {
+      for (const [vk, vChange] of viewByKey) {
+        const existing = ln.data.multiView.viewDocs[vk];
+        const existingPath = typeof existing === 'string' ? existing : existing?.path;
+        const matched = existingPath === vChange.path
+          || (upstream && existingPath && (joinRelPath(baseDir, existingPath) === vChange.path || joinRelPath(hmDir, existingPath) === vChange.path));
+        if (matched) {
+          if (!existing || typeof existing !== 'object') {
+            ln.data.multiView.viewDocs[vk] = { path: vChange.path, sha256: vChange.digest };
+          } else {
+            existing.path = vChange.path;
+            existing.sha256 = vChange.digest;
+          }
+        }
+      }
+    }
   }
   return findProjectLive2DSource(project, files);
 }
 
-function downloadStandaloneChanges(rig, edits) {
+function downloadStandaloneChanges(rig, edits, headMorphEdits = new Map(), headMorphData = null) {
   const safeName = String(rig.name || 'avatar').replace(/[\\/:*?"<>|\x00-\x1f\s]+/g, '_').slice(0, 48) || 'avatar';
   const rigBytes = enc.encode(JSON.stringify(rig, null, 2));
-  if (!edits.size) {
+  if (!edits.size && !headMorphEdits.size) {
     downloadBlob(new Blob([rigBytes], { type: 'application/json' }), safeName + '-rig-tweaked.json');
     return;
   }
-  // One browser download for all edited layers. Keep safe rig-relative PNG names.
+  // One browser download for all edited layers & multiview head maps. Keep safe rig-relative PNG names.
   const entries = Object.create(null);
   entries['rig.json'] = rigBytes;
   let index = 0;
@@ -712,6 +783,14 @@ function downloadStandaloneChanges(rig, edits) {
     let path = isSafeRelativeAssetPath(src) ? normalizeRelPath(src) : '';
     if (!/\.png$/i.test(path) || /[:*?"<>|]/.test(path) || entries[path]) {
       do { path = 'layers/edited-' + (++index) + '.png'; } while (entries[path]);
+    }
+    entries[path] = png;
+  }
+  for (const [viewName, png] of headMorphEdits) {
+    const src = viewName === 'front' ? headMorphData?.frontSrc : headMorphData?.views?.[viewName]?.src;
+    let path = isSafeRelativeAssetPath(src) ? normalizeRelPath(src) : `multiview/head_${viewName}.png`;
+    if (!/\.png$/i.test(path) || /[:*?"<>|]/.test(path) || entries[path]) {
+      do { path = 'multiview/head_edited-' + (++index) + '.png'; } while (entries[path]);
     }
     entries[path] = png;
   }
@@ -807,6 +886,12 @@ export function initViewport2D(hooks = {}) {
             <button type="button" class="vp2d-tool-btn active-debug" data-debug-channel="color" data-i18n-2d="debugColor"></button>
             <button type="button" class="vp2d-tool-btn" data-debug-channel="normals" data-i18n-2d="debugNormals"></button>
             <button type="button" class="vp2d-tool-btn" data-debug-channel="depth" data-i18n-2d="debugDepth"></button>
+          </div>
+          <div class="vp2d-more-row" style="margin-top:6px">
+            <label id="vp2dSeeThroughLashLabel" style="display:flex;align-items:center;gap:6px;font-size:11px;color:#cbd5e1;cursor:pointer">
+              <input type="checkbox" id="vp2dSeeThroughLashCb">
+              <span data-i18n-2d="seeThroughLash"></span>
+            </label>
           </div>
         </div>
         <div class="vp2d-more-section" id="vp2dCapture3DSection" hidden>
@@ -1046,6 +1131,12 @@ export function initViewport2D(hooks = {}) {
             </div>
           </div>
           <div id="vp2dLayersContainer" style="display:flex;flex-direction:column;gap:5px"></div>
+          <details class="vp2d-sub-accordion" id="vp2dHeadViewsGroup" hidden>
+            <summary>
+              <span id="vp2dHeadViewsLabel" data-i18n-2d="secHeadMorphViews"></span>
+            </summary>
+            <div class="vp2d-head-views-list" id="vp2dHeadViewsContainer"></div>
+          </details>
         </div>
       </details>
     </aside>
@@ -1082,6 +1173,8 @@ export function initViewport2D(hooks = {}) {
   const moreToolsBtn = root.querySelector('#vp2dMoreToolsBtn');
   const flipXBtn = root.querySelector('#vp2dFlipXBtn');
   const seeThroughBtn = root.querySelector('#vp2dSeeThroughBtn');
+  const seeThroughLashLabel = root.querySelector('#vp2dSeeThroughLashLabel');
+  const seeThroughLashCb = root.querySelector('#vp2dSeeThroughLashCb');
   const pickOverlay = root.querySelector('#vp2dPickOverlay');
   const pickTitle = root.querySelector('#vp2dPickTitle');
   const pickCloseBtn = root.querySelector('#vp2dPickCloseBtn');
@@ -1177,6 +1270,9 @@ export function initViewport2D(hooks = {}) {
   const resetParamsBtn = root.querySelector('#vp2dResetParamsBtn');
   const layersSummaryLabel = root.querySelector('#vp2dLayersSummaryLabel');
   const layersContainer = root.querySelector('#vp2dLayersContainer');
+  const headViewsGroup = root.querySelector('#vp2dHeadViewsGroup');
+  const headViewsLabel = root.querySelector('#vp2dHeadViewsLabel');
+  const headViewsContainer = root.querySelector('#vp2dHeadViewsContainer');
   const showAllLayersBtn = root.querySelector('#vp2dShowAllLayersBtn');
   const saveRigTweaksBtn = root.querySelector('#vp2dSaveRigTweaksBtn');
   const layerEditorEmpty = root.querySelector('#vp2dLayerEditorEmpty');
@@ -1254,6 +1350,8 @@ export function initViewport2D(hooks = {}) {
   let selectedLayerId = null;
   let rigTweaksDirty = false;
   const editedLayerPngs = new Map();
+  const editedHeadMorphPngs = new Map();
+  let activePixelTarget = null;
   let editRevision = 0;
   let syncRevision = 0;
   let layerOrigSnapshot = new Map(); // layerId -> { depth, pivot: {x,y}, zIndex }
@@ -1348,6 +1446,8 @@ export function initViewport2D(hooks = {}) {
     btnResetParams: ['重置全部参数', 'Reset All'],
     btnShowAllLayers: ['全部显示', 'Show All'],
     seeThrough: [LIVE2D_STUDIO_I18N.seeThrough.zh, LIVE2D_STUDIO_I18N.seeThrough.en],
+    seeThroughLash: [LIVE2D_STUDIO_I18N.seeThroughLash.zh, LIVE2D_STUDIO_I18N.seeThroughLash.en],
+    secHeadMorphViews: [LIVE2D_STUDIO_I18N.secHeadMorphViews.zh, LIVE2D_STUDIO_I18N.secHeadMorphViews.en],
     debugColor: [LIVE2D_STUDIO_I18N.debugColor.zh, LIVE2D_STUDIO_I18N.debugColor.en],
     debugNormals: [LIVE2D_STUDIO_I18N.debugNormals.zh, LIVE2D_STUDIO_I18N.debugNormals.en],
     debugDepth: [LIVE2D_STUDIO_I18N.debugDepth.zh, LIVE2D_STUDIO_I18N.debugDepth.en],
@@ -1369,6 +1469,7 @@ export function initViewport2D(hooks = {}) {
     }
     // Title-only hints (elements whose visible label comes from another key)
     seeThroughBtn.title = tr(LIVE2D_STUDIO_I18N.seeThroughTitle.zh, LIVE2D_STUDIO_I18N.seeThroughTitle.en);
+    seeThroughLashLabel.title = tr(LIVE2D_STUDIO_I18N.seeThroughLashTitle.zh, LIVE2D_STUDIO_I18N.seeThroughLashTitle.en);
     pickTitle.textContent = tr(LIVE2D_STUDIO_I18N.pickTitle.zh, LIVE2D_STUDIO_I18N.pickTitle.en);
     pickCloseBtn.title = tr(LIVE2D_STUDIO_I18N.pickClose.zh, LIVE2D_STUDIO_I18N.pickClose.en);
     pickCloseBtn.setAttribute('aria-label', tr(LIVE2D_STUDIO_I18N.pickClose.zh, LIVE2D_STUDIO_I18N.pickClose.en));
@@ -1383,6 +1484,7 @@ export function initViewport2D(hooks = {}) {
     }
     updateLightingUI();
     updateCharacterSummaryUI();
+    rebuildHeadViewsList();
     refreshSaveLabel();
     pixelEditor.refreshLabels();
   }
@@ -1448,7 +1550,7 @@ export function initViewport2D(hooks = {}) {
   }
 
   function refreshSaveLabel() {
-    saveRigTweaksBtn.textContent = studioText(editedLayerPngs.size
+    saveRigTweaksBtn.textContent = studioText((editedLayerPngs.size || editedHeadMorphPngs.size)
       ? (userLoadedCustom ? 'pixelExport' : 'pixelSave') : 'btnSaveRigTweaks');
   }
 
@@ -1459,19 +1561,44 @@ export function initViewport2D(hooks = {}) {
     refreshSaveLabel();
   }
 
+  const HEAD_VIEW_LABEL_KEYS = {
+    front: 'headViewFront',
+    left: 'headViewLeft',
+    right: 'headViewRight',
+    up: 'headViewUp',
+    down: 'headViewDown',
+  };
+
+  function headViewDisplayLabel(viewName) {
+    const key = HEAD_VIEW_LABEL_KEYS[viewName];
+    return key ? studioText(key) : String(viewName || '');
+  }
+
   const pixelEditor = createLayerPixelEditorModal({
     tr,
     async onApply({ layerId, canvas: editedCanvas, pngBytes }) {
-      if (!activeBundle || !renderer?.updateLayerTexture(layerId, editedCanvas)) {
-        throw new Error(studioText('pixelUnavailable'));
-      }
-      activeBundle.layerImages.set(layerId, editedCanvas);
-      editedLayerPngs.set(layerId, pngBytes);
-      markRigTweaksDirty(true);
-      renderer.render(currentParams, { deterministic: deterministicMode });
-      if (lastPickPoint) {
-        const { x, y } = lastPickPoint;
-        renderPickOverlay(renderer.pickLayersAtCanvasPoint(x, y), lastPickPoint);
+      const target = activePixelTarget;
+      if (target?.kind === 'headMorph') {
+        const viewName = target.viewName;
+        if (!activeBundle?.headMorphImages || !renderer?.updateHeadMorphViewTexture(viewName, editedCanvas)) {
+          throw new Error(studioText('pixelUnavailable'));
+        }
+        activeBundle.headMorphImages[viewName] = editedCanvas;
+        editedHeadMorphPngs.set(viewName, pngBytes);
+        markRigTweaksDirty(true);
+        renderer.render(currentParams, { deterministic: deterministicMode });
+      } else {
+        if (!activeBundle || !renderer?.updateLayerTexture(layerId, editedCanvas)) {
+          throw new Error(studioText('pixelUnavailable'));
+        }
+        activeBundle.layerImages.set(layerId, editedCanvas);
+        editedLayerPngs.set(layerId, pngBytes);
+        markRigTweaksDirty(true);
+        renderer.render(currentParams, { deterministic: deterministicMode });
+        if (lastPickPoint) {
+          const { x, y } = lastPickPoint;
+          renderPickOverlay(renderer.pickLayersAtCanvasPoint(x, y), lastPickPoint);
+        }
       }
       if (userLoadedCustom) {
         notify(studioText('pixelStandalone'), 4200);
@@ -1499,10 +1626,34 @@ export function initViewport2D(hooks = {}) {
     const layer = activeBundle?.rig?.layers?.find(l => l.id === layerId);
     const image = layer && (activeBundle.layerImages.get(layerId) || activeBundle.layerImages.get(layer.src));
     try {
-      if (image && pixelEditor.open({ layerId, layerName: layer.name || layerId, image })) return true;
+      if (image) {
+        activePixelTarget = { kind: 'layer', layerId };
+        if (pixelEditor.open({ layerId, layerName: layer.name || layerId, image })) return true;
+      }
     } catch (error) {
       console.warn('[viewport-2d] Pixel editor:', error);
     }
+    activePixelTarget = null;
+    notify(studioText('pixelUnavailable'));
+    return false;
+  }
+
+  function openHeadMorphPixelEditor(viewName) {
+    if (destroyed || exporting || pixelEditor.isOpen) return false;
+    const key = String(viewName || '').trim();
+    const valid = key === 'front' || HEAD_VIEW_NAMES.includes(key);
+    const image = valid ? activeBundle?.headMorphImages?.[key] : null;
+    const hasView = key === 'front' ? Boolean(image) : Boolean(image && activeBundle?.headMorph?.data?.views?.[key]);
+    try {
+      if (hasView && image) {
+        activePixelTarget = { kind: 'headMorph', viewName: key };
+        const label = `head_${key}.png (${headViewDisplayLabel(key)})`;
+        if (pixelEditor.open({ layerId: `head_${key}`, layerName: label, image })) return true;
+      }
+    } catch (error) {
+      console.warn('[viewport-2d] Head morph pixel editor:', error);
+    }
+    activePixelTarget = null;
     notify(studioText('pixelUnavailable'));
     return false;
   }
@@ -1670,6 +1821,62 @@ export function initViewport2D(hooks = {}) {
       layersContainer.appendChild(row);
     }
     refreshLayerEditorUI();
+    rebuildHeadViewsList();
+  }
+
+  function getEditableHeadMorphViews() {
+    if (!activeBundle?.headMorph || !activeBundle?.headMorphImages) return [];
+    const views = [];
+    for (const vn of ['front', ...HEAD_VIEW_NAMES]) {
+      const img = activeBundle.headMorphImages[vn];
+      if (!img) continue;
+      if (vn === 'front' || activeBundle.headMorph.data?.views?.[vn]) {
+        views.push(vn);
+      }
+    }
+    return views;
+  }
+
+  function rebuildHeadViewsList() {
+    headViewsContainer.innerHTML = '';
+    const views = getEditableHeadMorphViews();
+    if (!views.length) {
+      headViewsGroup.hidden = true;
+      return;
+    }
+    headViewsGroup.hidden = false;
+    headViewsLabel.textContent = `${studioText('secHeadMorphViews')} (${views.length})`;
+    for (const vn of views) {
+      const row = document.createElement('div');
+      row.className = 'vp2d-head-view-row';
+      row.dataset.headView = vn;
+
+      const meta = document.createElement('div');
+      meta.className = 'vp2d-head-view-meta';
+
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'vp2d-layer-name';
+      nameSpan.textContent = `head_${vn}.png`;
+
+      const badge = document.createElement('span');
+      badge.className = 'vp2d-layer-badge';
+      badge.textContent = headViewDisplayLabel(vn);
+
+      meta.append(nameSpan, badge);
+
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'vp2d-btn sm vp2d-pixel-open';
+      editBtn.setAttribute('data-i18n-2d', 'pixelOpen');
+      editBtn.textContent = studioText('pixelOpen');
+      editBtn.addEventListener('click', ev => {
+        ev.stopPropagation();
+        openHeadMorphPixelEditor(vn);
+      });
+
+      row.append(meta, editBtn);
+      headViewsContainer.appendChild(row);
+    }
   }
 
   function syncLayerPreviewOverrides() {
@@ -1683,6 +1890,14 @@ export function initViewport2D(hooks = {}) {
     renderer.setSeeThrough(next);
     seeThroughBtn.classList.toggle('active', next);
     seeThroughBtn.setAttribute('aria-pressed', String(next));
+    if (paused || deterministicMode) renderer.render(currentParams);
+  }
+
+  function setSeeThroughLashUI(enabled) {
+    if (!renderer) return;
+    const next = Boolean(enabled);
+    renderer.setSeeThroughLash(next);
+    seeThroughLashCb.checked = next;
     if (paused || deterministicMode) renderer.render(currentParams);
   }
 
@@ -1900,7 +2115,9 @@ export function initViewport2D(hooks = {}) {
 
     syncRevision++;
     pixelEditor.close();
+    activePixelTarget = null;
     editedLayerPngs.clear();
+    editedHeadMorphPngs.clear();
     activeProjectSource = projectSource;
     userLoadedCustom = !projectSource;
     lastProjectStamp = projectSource?.stamp || '';
@@ -1924,9 +2141,11 @@ export function initViewport2D(hooks = {}) {
     if (renderer.getSeeThrough() !== true) {
       renderer.setSeeThrough(true);
     }
+    renderer.setSeeThroughLash(false);
     renderer.setDebugChannel('color');
     seeThroughBtn.classList.toggle('active', renderer.getSeeThrough());
     seeThroughBtn.setAttribute('aria-pressed', String(renderer.getSeeThrough()));
+    seeThroughLashCb.checked = renderer.getSeeThroughLash();
     for (const btn of root.querySelectorAll('[data-debug-channel]')) {
       btn.classList.toggle('active-debug', btn.dataset.debugChannel === 'color');
     }
@@ -2464,9 +2683,15 @@ export function initViewport2D(hooks = {}) {
     }
     if (userLoadedCustom) {
       if (silent) return false;
-      const hasPixels = editedLayerPngs.size > 0;
-      downloadStandaloneChanges(activeBundle.rig, editedLayerPngs);
+      const hasPixels = editedLayerPngs.size > 0 || editedHeadMorphPngs.size > 0;
+      downloadStandaloneChanges(
+        activeBundle.rig,
+        editedLayerPngs,
+        editedHeadMorphPngs,
+        activeBundle.headMorph?.data || null
+      );
       editedLayerPngs.clear();
+      editedHeadMorphPngs.clear();
       markRigTweaksDirty(false);
       notify(hasPixels ? studioText('pixelExported') : tr('已导出更新后的绑骨 JSON。', 'Updated rig JSON exported.'), 4200);
       return false;
@@ -2475,9 +2700,15 @@ export function initViewport2D(hooks = {}) {
     const { project, files } = hooks.get?.() || {};
     const source = activeProjectSource;
     const revision = editRevision;
-    const hasPixels = editedLayerPngs.size > 0;
+    const hasPixels = editedLayerPngs.size > 0 || editedHeadMorphPngs.size > 0;
     const updated = await writeRigEdits({
-      project, files, source, rig: activeBundle.rig, editedLayerPngs,
+      project,
+      files,
+      source,
+      rig: activeBundle.rig,
+      editedLayerPngs,
+      editedHeadMorphPngs,
+      headMorphData: activeBundle.headMorph?.data || null,
       isCurrent() {
         const live = hooks.get?.();
         return !destroyed && activeProjectSource === source && revision === editRevision &&
@@ -2488,6 +2719,7 @@ export function initViewport2D(hooks = {}) {
     lastProjectStamp = updated.stamp;
     activeProjectSource = { ...source, stamp: updated.stamp, kind: updated.kind, rigPath: updated.rigPath || '' };
     editedLayerPngs.clear();
+    editedHeadMorphPngs.clear();
     markRigTweaksDirty(false);
     hooks.changed?.();
     if (!silent) {
@@ -2532,10 +2764,14 @@ export function initViewport2D(hooks = {}) {
     );
   };
 
-  // See-Through bangs toggle + Render Debug channel switcher
+  // See-Through bangs toggle + opt-in lash toggle + Render Debug channel switcher
   seeThroughBtn.onclick = () => {
     if (!renderer) return;
     setSeeThroughUI(!renderer.getSeeThrough());
+  };
+  seeThroughLashCb.onchange = () => {
+    if (!renderer) return;
+    setSeeThroughLashUI(seeThroughLashCb.checked);
   };
   for (const btn of root.querySelectorAll('[data-debug-channel]')) {
     btn.onclick = ev => {
@@ -3431,6 +3667,7 @@ export function initViewport2D(hooks = {}) {
   if (renderer) {
     seeThroughBtn.classList.toggle('active', Boolean(renderer.getSeeThrough?.()));
     seeThroughBtn.setAttribute('aria-pressed', String(Boolean(renderer.getSeeThrough?.())));
+    seeThroughLashCb.checked = Boolean(renderer.getSeeThroughLash?.());
     for (const btn of root.querySelectorAll('[data-debug-channel]')) {
       btn.classList.toggle('active-debug', btn.dataset.debugChannel === (renderer.getDebugChannel?.() || 'color'));
     }
@@ -3451,7 +3688,9 @@ export function initViewport2D(hooks = {}) {
       if (!activeBundle || !userLoadedCustom) {
         if (!userLoadedCustom && activeBundle) {
           pixelEditor.close();
+          activePixelTarget = null;
           editedLayerPngs.clear();
+          editedHeadMorphPngs.clear();
           markRigTweaksDirty(false);
           activeProjectSource = null;
           hidePickOverlay();
@@ -3496,6 +3735,9 @@ export function initViewport2D(hooks = {}) {
         rigPath: found.rigPath || '',
         baseDir,
         layerPathById: bundle.layerPathById,
+        headMorphPath: bundle.headMorphPath || found.headMorphPath || '',
+        headMorphViewPathByKey: bundle.headMorphViewPathByKey,
+        viewPathByKey: found.viewPathByKey,
       });
     } catch (err) {
       console.warn('[viewport-2d] Project sync failed:', err);
@@ -3517,7 +3759,8 @@ export function initViewport2D(hooks = {}) {
 
   const morphoLive2DApi = {
     openPixelEditor,
-    hasEditedLayers: () => editedLayerPngs.size > 0,
+    openHeadMorphPixelEditor,
+    hasEditedLayers: () => editedLayerPngs.size > 0 || editedHeadMorphPngs.size > 0,
     get ready() {
       return Boolean(renderer && activeBundle?.rig && renderer.layerEntries.length > 0);
     },
@@ -3533,9 +3776,11 @@ export function initViewport2D(hooks = {}) {
         boneCount: rig?.bones?.length || 0,
         hasLighting: Boolean(renderer?.hasNormalMap()),
         hasHeadMorph: Boolean(renderer?.hasHeadMorph()),
+        headMorphViews: getEditableHeadMorphViews(),
         hasDepthMap: Boolean(renderer?.hasDepthMap?.()),
         hasHairFlowMap: Boolean(renderer?.hasHairFlowMap?.()),
         seeThrough: Boolean(renderer?.getSeeThrough?.()),
+        seeThroughLash: Boolean(renderer?.getSeeThroughLash?.()),
         eyeParallax: Boolean(renderer?.getEyeParallaxEnabled?.()),
         debugChannel: renderer?.getDebugChannel?.() || 'color',
         viewMode: renderer?.viewMode || 'stage',
@@ -3565,6 +3810,24 @@ export function initViewport2D(hooks = {}) {
     },
     getSeeThrough() {
       return Boolean(renderer?.getSeeThrough?.());
+    },
+    setSeeThroughLash(enabled) {
+      setSeeThroughLashUI(Boolean(enabled));
+      return Boolean(renderer?.getSeeThroughLash?.());
+    },
+    getSeeThroughLash() {
+      return Boolean(renderer?.getSeeThroughLash?.());
+    },
+    setSeeThroughStrengths(opts) {
+      renderer?.setSeeThroughStrengths?.(opts);
+      if (seeThroughLashCb && renderer?.getSeeThroughLash) {
+        seeThroughLashCb.checked = renderer.getSeeThroughLash();
+      }
+      if (paused || deterministicMode) renderer?.render?.(currentParams, { deterministic: deterministicMode });
+      return renderer?.getSeeThroughStrengths?.() || { brow: 0.68, lash: 0 };
+    },
+    getSeeThroughStrengths() {
+      return renderer?.getSeeThroughStrengths?.() || { brow: 0.68, lash: 0 };
     },
     setDebugChannel(ch) {
       setDebugChannelUI(ch);
@@ -3668,6 +3931,7 @@ export function initViewport2D(hooks = {}) {
       explodedOrbit,
       stepSeconds,
       seeThrough,
+      seeThroughLash,
       debugChannel,
     } = {}) {
       if (!renderer) return;
@@ -3679,6 +3943,7 @@ export function initViewport2D(hooks = {}) {
       if (bgMode !== undefined) setBgModeUI(bgMode);
       if (flipX !== undefined) setFlipXUI(Boolean(flipX));
       if (seeThrough !== undefined) setSeeThroughUI(Boolean(seeThrough));
+      if (seeThroughLash !== undefined) setSeeThroughLashUI(Boolean(seeThroughLash));
       if (debugChannel !== undefined) setDebugChannelUI(debugChannel);
       if (lighting !== undefined) {
         if (typeof lighting === 'boolean') {
@@ -3843,7 +4108,9 @@ export function initViewport2D(hooks = {}) {
     if (destroyed) return;
     destroyed = true;
     pixelEditor.close();
+    activePixelTarget = null;
     editedLayerPngs.clear();
+    editedHeadMorphPngs.clear();
     pause();
     ro.disconnect();
     unsubLocale();

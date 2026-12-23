@@ -166,17 +166,22 @@ export function applyBrushDab(rgba, width, height, {
         const cr = samples[curOff], cg = samples[curOff + 1], cb = samples[curOff + 2], ca = samples[curOff + 3];
         if (!ca) continue;
         let isOuterEdge = false;
+        let isStrict1pxEdge = false;
         const ny0 = Math.max(0, py - 2), ny1 = Math.min(height - 1, py + 2);
         const nx0 = Math.max(0, px - 2), nx1 = Math.min(width - 1, px + 2);
-        for (let ny = ny0; ny <= ny1 && !isOuterEdge; ny++) {
+        for (let ny = ny0; ny <= ny1 && !(isOuterEdge && isStrict1pxEdge); ny++) {
           const dy2 = (ny - py) * (ny - py);
           const rowOff = (ny - sy) * stride;
           for (let nx = nx0; nx <= nx1; nx++) {
             const nd2 = dy2 + (nx - px) * (nx - px);
             if (!nd2 || nd2 > 4) continue;
-            if (samples[rowOff + (nx - sx) * 4 + 3] <= 16) {
+            const na = samples[rowOff + (nx - sx) * 4 + 3];
+            if (na <= 16) {
               isOuterEdge = true;
-              break;
+              if (nd2 <= 2 && na === 0) {
+                isStrict1pxEdge = true;
+                break;
+              }
             }
           }
         }
@@ -185,7 +190,11 @@ export function applyBrushDab(rgba, width, height, {
         const sat = Math.max(cr, cg, cb) - Math.min(cr, cg, cb);
         const neutralFringe = lum > 140 && sat < 48;
         const tintedFringe = !neutralFringe && lum > 150 && sat < 85;
+        // Strict outermost 1px dark-outline mid-gray burr tier (lum 65..140, sat < 95):
+        // never expands to 2px depth so 2px thin lineart cannot be chewed into inner fills.
+        const darkOutlineFringe = !neutralFringe && !tintedFringe && isStrict1pxEdge && lum > 65 && sat < 95;
         let er = 0, eg = 0, eb = 0, hasEdge = false;
+        let darkEdgeLum = 0;
         if (neutralFringe || tintedFringe) {
           const minDarkDelta = tintedFringe ? 60 : 24;
           let wSum = 0;
@@ -217,6 +226,34 @@ export function applyBrushDab(rgba, width, height, {
             eb /= wSum;
             hasEdge = true;
           }
+        } else if (darkOutlineFringe) {
+          const dNy0 = Math.max(0, py - 1), dNy1 = Math.min(height - 1, py + 1);
+          const dNx0 = Math.max(0, px - 1), dNx1 = Math.min(width - 1, px + 1);
+          let bestDist2 = Infinity;
+          let bestNLum = Infinity;
+          for (let ny = dNy0; ny <= dNy1; ny++) {
+            const dy2 = (ny - py) * (ny - py);
+            const rowOff = (ny - sy) * stride;
+            for (let nx = dNx0; nx <= dNx1; nx++) {
+              const nd2 = dy2 + (nx - px) * (nx - px);
+              if (!nd2 || nd2 > 2) continue;
+              const nOff = rowOff + (nx - sx) * 4;
+              const na = samples[nOff + 3];
+              if (na < 180) continue;
+              const nr = samples[nOff], ng = samples[nOff + 1], nb = samples[nOff + 2];
+              const nLum = 0.299 * nr + 0.587 * ng + 0.114 * nb;
+              if (nLum >= 68 || (lum - nLum) < 28) continue;
+              if (nd2 < bestDist2 || (nd2 === bestDist2 && nLum < bestNLum)) {
+                bestDist2 = nd2;
+                bestNLum = nLum;
+                er = nr;
+                eg = ng;
+                eb = nb;
+                darkEdgeLum = nLum;
+                hasEdge = true;
+              }
+            }
+          }
         }
         let outA = ca;
         if (ca < cutoff) {
@@ -226,9 +263,15 @@ export function applyBrushDab(rgba, width, height, {
           if (outA === ca && !hasEdge) continue;
         } else {
           if (!hasEdge) continue;
-          const lumEdge = 0.299 * er + 0.587 * eg + 0.114 * eb;
-          const cov = clamp((255 - lum) / Math.max(32, 255 - lumEdge), 0, 1);
-          const targetA = Math.round(ca * cov);
+          let targetA;
+          if (darkOutlineFringe) {
+            const tWhite = clamp((lum - darkEdgeLum) / Math.max(1, 255 - darkEdgeLum), 0, 0.96);
+            targetA = Math.round(ca * (1 - tWhite));
+          } else {
+            const lumEdge = 0.299 * er + 0.587 * eg + 0.114 * eb;
+            const cov = clamp((255 - lum) / Math.max(32, 255 - lumEdge), 0, 1);
+            targetA = Math.round(ca * cov);
+          }
           outA = Math.round(ca * (1 - weight) + targetA * weight);
         }
         if (dabWeight && dabWeight.length === width * height) dabWeight[pidx] = wByte;

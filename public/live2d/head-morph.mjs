@@ -131,6 +131,10 @@ export class MultiViewHeadMorph {
     return this.alpha;
   }
 
+  invalidateComposite() {
+    this.dirtyComposite = true;
+  }
+
   /**
    * Update blend weights, shared vertex positions, and world-space output quad.
    * `angleX`, `angleY` are in -30..30 degrees.

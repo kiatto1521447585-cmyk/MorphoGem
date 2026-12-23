@@ -402,6 +402,8 @@ HAIR_OVERLAY_RE = re.compile(
 ROTATION_UNITS = {"deg", "degree", "degrees", "rad", "radian", "radians"}
 TORSO_BONE_RE = re.compile(r"torso|body|chest", re.IGNORECASE)
 ARM_CHILD_RE = re.compile(r"arm|sleeve|cardigan|coat|jacket|shoulder", re.IGNORECASE)
+NECK_CHILD_RE = re.compile(r"neck|collar", re.IGNORECASE)
+HEAD_BONE_RE = re.compile(r"head|face|skull", re.IGNORECASE)
 DIAGONAL_PAIRS = (("left", "up"), ("left", "down"), ("right", "up"), ("right", "down"))
 
 
@@ -673,11 +675,17 @@ def build_stability_diagnostics(char_dir: Path, rig: dict) -> dict:
         for child in all_bones:
             if child.get("parentId") != torso["id"]:
                 continue
+            if HEAD_BONE_RE.search(child["id"]):
+                continue
             child_layers = layers_by_bone.get(child["id"], [])
-            is_arm_like = bool(ARM_CHILD_RE.search(child["id"])) or any(
-                ARM_CHILD_RE.search(str(cl.get("id", ""))) for cl in child_layers
+            is_named_attach = bool(
+                ARM_CHILD_RE.search(child["id"]) or NECK_CHILD_RE.search(child["id"])
+            ) or any(
+                ARM_CHILD_RE.search(str(cl.get("id", ""))) or NECK_CHILD_RE.search(str(cl.get("id", "")))
+                for cl in child_layers
             )
-            if not is_arm_like:
+            is_torso_attached = is_named_attach or bool(child_layers)
+            if not is_torso_attached:
                 continue
             if _has_prop(child, ("perspectiveX", "perspectiveY")) or child.get("inheritPerspective") is True:
                 continue
@@ -714,9 +722,9 @@ def build_stability_diagnostics(char_dir: Path, rig: dict) -> dict:
                 "severity": "warning",
                 "subject": f"bone:{child['id']}",
                 "detail": (
-                    f"child bone '{child['id']}' under torso '{torso['id']}' drives arm/sleeve art without "
-                    f"perspectiveX/Y bindings or inheritPerspective:true, and its region/depth is out of sync "
-                    f"(regionConsistent={region_ok}, depthMaxDiff={depth_diff:.3f})."
+                    f"child bone '{child['id']}' under torso '{torso['id']}' drives torso-attached art "
+                    f"(arm/sleeve/neck/collar) without perspectiveX/Y bindings or inheritPerspective:true, "
+                    f"and its region/depth is out of sync (regionConsistent={region_ok}, depthMaxDiff={depth_diff:.3f})."
                 ),
             })
 

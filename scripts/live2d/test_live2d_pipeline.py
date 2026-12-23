@@ -2849,6 +2849,7 @@ def main() -> int:
         "sTierFidelityTools": test_s_tier_fidelity_tools(),
         "aTierBakeJawBackHair": test_a_tier_bake_jaw_backhair_tools(),
         "v3JointCavityOnlyStability": test_v3_joint_cavity_only_stability(),
+        "v3Followup6Items": test_v3_followup_6items(),
     }
     print("\nALL TESTS PASSED:")
     print(json.dumps(results, indent=2, ensure_ascii=False))
@@ -3286,6 +3287,269 @@ def test_v3_joint_cavity_only_stability() -> dict:
         "whiteEdgeDehaloPx": dh_rep["torso"]["whiteEdgeDehaloPx"],
         "templateBreathMax": 0.04,
         "stabilityRulesAdded": ["breatheExpandOvershoot", "closedEyeLeak"],
+    }
+
+
+def test_v3_followup_6items() -> dict:
+    """v3 follow-up: neck childPerspectiveSync, build_morph --tps-smoothing/52x56/ear strip,
+    dehalo dark-outline mid-gray burr + decoupled postFeather + --only byte-level bbox invariance."""
+    print("[12/12] Testing v3 follow-up (neck perspective guard, TPS smoothing + ear strip, dark dehalo + postFeather) ...")
+    import audit_rig  # noqa: E402
+    import k2d_imaging as k2d_mod  # noqa: E402
+
+    # ================= 1. P0-2: humanoid template neck defaults + childPerspectiveSync guard =================
+    tpl_path = REPO_ROOT / "skills" / "morphogem-live2d-25d" / "templates" / "rig.skeleton.humanoid.json"
+    tpl = json.loads(tpl_path.read_text(encoding="utf-8"))
+    neck_bone = next(b for b in tpl["bones"] if b["id"] == "neck")
+    torso_bone = next(b for b in tpl["bones"] if b["id"] == "torso")
+    neck_layer = next(l for l in tpl["layers"] if l["id"] == "neck")
+    torso_layer = next(l for l in tpl["layers"] if l["id"] == "torso")
+    assert neck_bone.get("inheritPerspective") is True, neck_bone
+    assert float(neck_layer.get("depth", 99)) == float(torso_layer.get("depth", 0.0)) == 0.0
+    assert any(bd.get("param") == "ParamBreath" and bd.get("property") == "ty" for bd in torso_bone.get("bindings", []))
+    assert not any(bd.get("param") == "ParamBreath" and bd.get("property") == "ty" for bd in neck_bone.get("bindings", []))
+
+    with tempfile.TemporaryDirectory(prefix="mgem_v3_neck_") as td:
+        nd = Path(td)
+        (nd / "layers").mkdir()
+        px_img = np.zeros((16, 16, 4), dtype=np.uint8)
+        px_img[:, :, :3] = (200, 170, 155)
+        px_img[:, :, 3] = 255
+
+        def _prep_rig(rig_obj: dict) -> None:
+            for l in rig_obj["layers"]:
+                p = nd / l["src"]
+                p.parent.mkdir(parents=True, exist_ok=True)
+                Image.fromarray(px_img, "RGBA").save(str(p), format="PNG")
+            (nd / "rig.json").write_text(json.dumps(rig_obj, indent=2), encoding="utf-8")
+
+        base_rig = json.loads(json.dumps(tpl))
+        for l in base_rig["layers"]:
+            l["bbox"] = {"x": 8, "y": 8, "width": 16, "height": 16}
+            l["src"] = f"layers/{l['id']}.png"
+
+        # Default template passes --strict-stability with 0 warnings out of the box!
+        _prep_rig(base_rig)
+        rc_ok, out_ok, err_ok = run_cli(
+            LIVE2D_DIR / "audit_rig.py",
+            ["--character-dir", str(nd), "--strict-stability", "--no-write", "--json"],
+        )
+        assert rc_ok == 0 and "Traceback" not in err_ok, err_ok
+        sd_ok = json.loads(out_ok)["stabilityDiagnostics"]
+        assert sd_ok["warningCount"] == 0, sd_ok["warnings"]
+
+        # Remove inheritPerspective on neck -> --strict-stability must fail with childPerspectiveSync on neck!
+        bad_rig = json.loads(json.dumps(base_rig))
+        for b in bad_rig["bones"]:
+            if b["id"] == "neck":
+                b.pop("inheritPerspective", None)
+        _prep_rig(bad_rig)
+        rc_bad, out_bad, err_bad = run_cli(
+            LIVE2D_DIR / "audit_rig.py",
+            ["--character-dir", str(nd), "--strict-stability", "--no-write", "--json"],
+            expect_ok=False,
+        )
+        assert rc_bad == 1 and "Traceback" not in err_bad, err_bad
+        sd_bad = json.loads(out_bad)["stabilityDiagnostics"]
+        assert sd_bad["childPerspectiveSync"]["ok"] is False
+        assert any(i["childBone"] == "neck" for i in sd_bad["childPerspectiveSync"]["issues"]), sd_bad["childPerspectiveSync"]
+        assert any(w["rule"] == "childPerspectiveSync" and w["subject"] == "bone:neck" for w in sd_bad["warnings"])
+
+    # ================= 2. P1-4: build_morph.py --tps-smoothing 0.25 --grid 52x56 --tps-only + 4-way ear strip =================
+    with tempfile.TemporaryDirectory(prefix="mgem_v3_morph_") as td:
+        md = Path(td)
+        (md / "generated").mkdir(parents=True)
+        (md / "multiview").mkdir(parents=True)
+        bw, bh = 160, 180
+
+        def _draw_head_view(dx: int, dy: int) -> np.ndarray:
+            arr = np.zeros((bh, bw, 4), dtype=np.uint8)
+            cx, cy = 80 + dx, 90 + dy
+            # Left & right ears
+            cv2.ellipse(arr, (cx - 46, cy + 4), (10, 18), 0, 0, 360, (226, 188, 172, 255), -1)
+            cv2.ellipse(arr, (cx + 46, cy + 4), (10, 18), 0, 0, 360, (226, 188, 172, 255), -1)
+            # Bare head oval with dark outline
+            cv2.ellipse(arr, (cx, cy), (44, 58), 0, 0, 360, (238, 204, 186, 255), -1)
+            cv2.ellipse(arr, (cx, cy), (44, 58), 0, 0, 360, (70, 44, 48, 255), 2)
+            return arr
+
+        shifts = {"front": (0, 0), "left": (-7, 0), "right": (7, 0), "up": (0, -6), "down": (0, 6)}
+        base_pts = [
+            # Left ear outer helix + ear-cheek junction + earlobe
+            (26, 78), (24, 90), (26, 102), (30, 110), (36, 78), (36, 94), (36, 108),
+            # Right ear outer helix + ear-cheek junction + earlobe
+            (134, 78), (136, 90), (134, 102), (130, 110), (124, 78), (124, 94), (124, 108),
+            # Forehead, cheeks, chin
+            (80, 34), (80, 146), (56, 62), (104, 62), (54, 126), (106, 126),
+        ]
+        lm_map = {}
+        view_args = []
+        for vn, (dx, dy) in shifts.items():
+            vp = md / "generated" / f"view_{vn}.png"
+            Image.fromarray(_draw_head_view(dx, dy), "RGBA").save(str(vp), format="PNG")
+            lm_map[vn] = [[px + dx, py + dy] for (px, py) in base_pts]
+            view_args.append(f"{vn}=generated/view_{vn}.png")
+        lm_path = md / "multiview" / "landmarks.json"
+        lm_path.write_text(json.dumps(lm_map), encoding="utf-8")
+
+        rc_m, out_m, err_m = run_cli(
+            LIVE2D_DIR / "build_morph.py",
+            [
+                "--character-dir", str(md),
+                "--bbox", f"0,0,{bw},{bh}",
+                "--views", ",".join(view_args),
+                "--landmarks", str(lm_path),
+                "--grid", "52x56",
+                "--tps-smoothing", "0.25",
+                "--tps-only",
+            ],
+        )
+        assert rc_m == 0 and "Traceback" not in err_m, err_m
+        mrep = json.loads(out_m)
+        assert mrep["ok"] is True
+        assert mrep["grid"] == [52, 56]
+        assert abs(float(mrep["tpsSmoothing"]) - 0.25) < 1e-6
+        for vn in ("left", "right", "up", "down"):
+            assert mrep["views"][vn]["flowMethod"] == "tps", mrep["views"][vn]
+            assert mrep["views"][vn]["minJacobianDet"] > 0, mrep["views"][vn]
+        for dk in ("left+up", "left+down", "right+up", "right+down"):
+            assert dk in mrep["diagonals"] and mrep["diagonals"][dk]["minJacobianDet"] > 0, mrep["diagonals"]
+        assert mrep["earVerifyStrip"] == {
+            "directions": ["left", "right", "up", "down"],
+            "zoom": 3,
+            "includedInVerifySheet": True,
+        }
+        verify_png = Path(mrep["verifySheet"])
+        assert verify_png.is_file()
+        with Image.open(verify_png) as v_im:
+            assert v_im.width == bw * 3
+            assert v_im.height > bh * 4 + 40, f"expected ear 3x verify strip appended below 4 rows, got h={v_im.height}"
+
+    # ================= 3. P1-5: dark-outline 1px dehalo + decoupled postFeather + --only byte-level bbox =================
+    # 3a. Direct k2d_imaging.dehalo_white_outer_edge on outermost 1px rgba(118,98,108,255) burr + 2px dark wine-red outline
+    direct = np.zeros((16, 18, 4), dtype=np.uint8)
+    direct[2:14, 2:16] = [118, 98, 108, 255]   # outermost 1px gray-purple burr (lum=105.1 in 65..140)
+    direct[3:13, 3:15] = [40, 12, 20, 255]     # 2px dark wine-red outline
+    direct[5:11, 5:13] = [246, 178, 196, 255]  # interior pink fill
+    direct[7, 13] = [118, 98, 108, 255]        # 2px-deep pixel (NOT strict 1px!) -> must stay untouched
+    prot_mask = np.zeros((16, 18), dtype=bool)
+    prot_mask[2, :] = True                     # top rim protected -> must stay untouched
+    d_clean, d_cnt = k2d_mod.dehalo_white_outer_edge(direct, protect_mask=prot_mask)
+    assert d_cnt > 0
+    assert tuple(int(v) for v in d_clean[7, 2, :3]) == (40, 12, 20)
+    assert 150 <= int(d_clean[7, 2, 3]) <= 175, int(d_clean[7, 2, 3])
+    assert tuple(int(v) for v in d_clean[2, 8]) == (118, 98, 108, 255), "protect_mask rim must be exempt"
+    assert tuple(int(v) for v in d_clean[7, 13]) == (118, 98, 108, 255), "2px-deep pixel must stay untouched"
+    assert np.array_equal(d_clean[5:11, 5:13], direct[5:11, 5:13]), "inner pink fill must have 0 pixels modified"
+    # Second pass is idempotent (0 additional pixels modified)
+    d_clean2, d_cnt2 = k2d_mod.dehalo_white_outer_edge(d_clean, protect_mask=prot_mask)
+    assert d_cnt2 == 0 and np.array_equal(d_clean2, d_clean)
+
+    # 3b. End-to-end white-bg pink sleeve with 32px elbow postFeather + --only byte-level bbox invariance
+    with tempfile.TemporaryDirectory(prefix="mgem_v3_postfeather_") as td:
+        pd_dir = Path(td)
+        (pd_dir / "generated").mkdir()
+        h, w = 140, 100
+        pink = np.array([235, 165, 185], dtype=np.uint8)
+        ink = np.array([40, 12, 20], dtype=np.uint8)
+        burr = np.array([135, 118, 126], dtype=np.uint8)  # lum=124.0 in 65..140; survives white decontam at lum~69.2
+
+        # White-bg pink sleeve with 2px dark wine-red outline + 1px outermost gray-purple burr
+        wb = np.full((h, w, 3), 255, dtype=np.uint8)
+        wb[19:121, 19:81] = burr   # outermost 1px gray-purple burr
+        wb[20:120, 20:80] = ink    # 2px dark wine-red outline
+        wb[22:118, 22:78] = pink   # solid pink sleeve fill
+        Image.fromarray(wb, "RGB").save(str(pd_dir / "generated" / "sleeve.png"), format="PNG")
+
+        # Confirm baseline bug: pre-decontaminating a 32px feathered pink ramp darkens pink luma by > 20!
+        ramp_y = np.mgrid[0:h, 0:w][0].astype(np.float32)
+        t_ramp = np.clip((ramp_y - 78.0) / 32.0, 0.0, 1.0)
+        fade = 1.0 - (t_ramp * t_ramp * (3.0 - 2.0 * t_ramp))
+        pre_alpha = k2d_mod.extract_fg_alpha(wb, 244) * fade
+        pre_rgba = k2d_mod.make_rgba(wb, pre_alpha, decontaminate=True)
+        pink_luma = 0.299 * 235 + 0.587 * 165 + 0.114 * 185
+        pre_mid = pre_rgba[94, 50, :3].astype(np.float32)
+        pre_luma = float(0.299 * pre_mid[0] + 0.587 * pre_mid[1] + 0.114 * pre_mid[2])
+        assert pink_luma - pre_luma > 20.0, f"expected legacy pre-decontam darkening > 20, got {pink_luma - pre_luma:.2f}"
+
+        plan = {
+            "sources": {"sleeve": "generated/sleeve.png"},
+            "defaults": {"pad": 2, "decontaminate": True},
+            "layers": [
+                {
+                    "id": "sleeve_upper",
+                    "source": "sleeve",
+                    "postFeather": {"type": "linear", "edge": "bottom", "cut": 110, "px": 32, "easing": "smooth"},
+                },
+                {
+                    "id": "eyelid_skin_r",
+                    "source": "sleeve",
+                    "mask": {"type": "rect", "x": 30, "y": 30, "w": 24, "h": 24},
+                },
+            ],
+        }
+        (pd_dir / "cut_plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        manual_eyelid_bbox = {"x": 31, "y": 29, "width": 27, "height": 33}
+        rig_init = {
+            "characterId": "pf-test",
+            "canvas": {"width": w, "height": h},
+            "layers": [
+                {"id": "sleeve_upper", "src": "layers/sleeve_upper.png", "zIndex": 1, "bbox": {"x": 0, "y": 0, "width": 1, "height": 1}},
+                {"id": "eyelid_skin_r", "src": "layers/eyelid_skin_r.png", "zIndex": 2, "bbox": dict(manual_eyelid_bbox)},
+            ],
+        }
+        (pd_dir / "rig.json").write_text(json.dumps(rig_init, indent=2), encoding="utf-8")
+
+        rc_pf, out_pf, err_pf = run_cli(
+            LIVE2D_DIR / "slice_layers.py",
+            ["--character-dir", str(pd_dir), "--plan", str(pd_dir / "cut_plan.json"), "--only", "sleeve_upper", "--update-rig"],
+        )
+        assert rc_pf == 0 and "Traceback" not in err_pf, err_pf
+        pf_rep = json.loads(out_pf)
+        assert pf_rep["ok"] is True
+        assert pf_rep["rigUpdated"] == ["sleeve_upper"]
+        s_rep = pf_rep["layers"][0]
+        assert s_rep.get("postFeatherApplied") is True
+        assert s_rep.get("whiteEdgeDehaloPx", 0) > 0, s_rep
+
+        # Load sliced sleeve back onto full canvas coordinates
+        with Image.open(pd_dir / "layers" / "sleeve_upper.png") as sl_im:
+            sl_img = np.asarray(sl_im.convert("RGBA"), dtype=np.uint8)
+        sb = s_rep["bbox"]
+        full_sl = np.zeros((h, w, 4), dtype=np.uint8)
+        x0, y0 = max(0, sb["x"]), max(0, sb["y"])
+        x1, y1 = min(w, sb["x"] + sb["width"]), min(h, sb["y"] + sb["height"])
+        full_sl[y0:y1, x0:x1] = sl_img[y0 - sb["y"] : y1 - sb["y"], x0 - sb["x"] : x1 - sb["x"]]
+
+        # (a) 32px elbow feather ramp tapers alpha smoothly while pink RGB luma shift < 3 (zero dark-pink band!)
+        assert 100 <= int(full_sl[94, 50, 3]) <= 155, f"expected ~50% feathered alpha at mid-ramp, got {full_sl[94, 50, 3]}"
+        assert int(full_sl[60, 50, 3]) == 255 and int(full_sl[112, 50, 3]) == 0
+        for fy in range(82, 108, 4):
+            px = full_sl[fy, 50, :3].astype(np.float32)
+            luma_fy = float(0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2])
+            assert abs(luma_fy - pink_luma) < 3.0, f"postFeather darkened pink at y={fy}: luma={luma_fy:.2f} vs {pink_luma:.2f}"
+
+        # (b) Outermost 1px gray-purple burr along side outline (x=19, y=50) cleared to dark wine-red (luma over #141A28 < 65)
+        edge_px = full_sl[50, 19]
+        assert tuple(int(v) for v in edge_px[:3]) == (40, 12, 20), f"expected dark wine-red outer edge, got {edge_px}"
+        ea = float(edge_px[3]) / 255.0
+        comp_luma = 0.299 * (edge_px[0] * ea + 20 * (1 - ea)) + 0.587 * (edge_px[1] * ea + 26 * (1 - ea)) + 0.114 * (edge_px[2] * ea + 40 * (1 - ea))
+        assert comp_luma < 65.0, f"expected cleaned outer burr luma < 65 over #141A28, got {comp_luma:.2f}"
+        # Interior pink sleeve untouched
+        assert tuple(int(v) for v in full_sl[50, 50]) == (235, 165, 185, 255)
+
+        # (c) --only sleeve_upper left untouched eyelid_skin_r bbox byte-for-byte intact in rig.json
+        rig_after = json.loads((pd_dir / "rig.json").read_text(encoding="utf-8"))
+        eye_after = next(l for l in rig_after["layers"] if l["id"] == "eyelid_skin_r")["bbox"]
+        assert json.dumps(eye_after, sort_keys=True) == json.dumps(manual_eyelid_bbox, sort_keys=True)
+
+    print("  PASS v3 follow-up: neck childPerspectiveSync, build_morph TPS smoothing=0.25/52x56/4-way ear 3x strip, dark-outline dehalo + postFeather (<3 luma shift) + --only invariance")
+    return {
+        "neckPerspectiveGuard": True,
+        "tpsSmoothing52x56MinDetPositive": True,
+        "earVerifyStripDirs": ["left", "right", "up", "down"],
+        "postFeatherLumaDelta": "<3",
+        "darkOutlineDehaloCleared": True,
     }
 
 

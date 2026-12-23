@@ -15,12 +15,11 @@
       "bindings": [
         { "param": "ParamBodyAngleX", "property": "perspectiveX", "inputRange": [-10, 10], "outputRange": [-0.12, 0.12] },
         { "param": "ParamBodyAngleY", "property": "perspectiveY", "inputRange": [-10, 10], "outputRange": [-0.08, 0.08] },
-        { "param": "ParamBodyAngleZ", "property": "rotation", "inputRange": [-10, 10], "outputRange": [-4, 4], "easing": "smooth" }
+        { "param": "ParamBodyAngleZ", "property": "rotation", "inputRange": [-10, 10], "outputRange": [-4, 4], "easing": "smooth" },
+        { "param": "ParamBreath", "property": "ty", "inputRange": [0, 1], "outputRange": [0, -3], "easing": "smooth" }
       ] },
-    { "id": "neck", "name": "Neck", "parentId": "torso", "pivot": { "x": 768, "y": 640 },
-      "bindings": [
-        { "param": "ParamBreath", "property": "ty", "inputRange": [0, 1], "outputRange": [0, -4], "easing": "smooth" }
-      ] },
+    { "id": "neck", "name": "Neck", "parentId": "torso", "inheritPerspective": true, "pivot": { "x": 768, "y": 640 },
+      "bindings": [] },
     { "id": "head", "name": "Head", "parentId": "neck", "pivot": { "x": 768, "y": 600 },
       "bindings": [
         { "param": "ParamAngleX", "property": "tx", "inputRange": [-30, 30], "outputRange": [-5, 5] },
@@ -29,19 +28,17 @@
         { "param": "ParamAngleY", "property": "perspectiveY", "inputRange": [-30, 30], "outputRange": [-0.52, 0.52] },
         { "param": "ParamAngleZ", "property": "rotation", "inputRange": [-30, 30], "outputRange": [-10, 10], "easing": "smooth" }
       ] },
-    { "id": "arm_l_upper", "name": "Arm L Upper", "parentId": "torso", "pivot": { "x": 1000, "y": 760 },
+    { "id": "arm_l_upper", "name": "Arm L Upper", "parentId": "torso", "inheritPerspective": true, "pivot": { "x": 1000, "y": 760 },
       "bindings": [
-        { "param": "ParamArmLA", "property": "rotation", "inputRange": [-1, 1], "outputRange": [-25, 25], "easing": "smooth" },
-        { "param": "ParamBreath", "property": "ty", "inputRange": [0, 1], "outputRange": [0, -3] }
+        { "param": "ParamArmLA", "property": "rotation", "inputRange": [-1, 1], "outputRange": [-25, 25], "easing": "smooth" }
       ] },
     { "id": "arm_l_lower", "name": "Arm L Lower", "parentId": "arm_l_upper", "pivot": { "x": 1080, "y": 1040 },
       "bindings": [
         { "param": "ParamArmLB", "property": "rotation", "inputRange": [-1, 1], "outputRange": [-35, 35], "easing": "smooth" }
       ] },
-    { "id": "arm_r_upper", "name": "Arm R Upper", "parentId": "torso", "pivot": { "x": 536, "y": 760 },
+    { "id": "arm_r_upper", "name": "Arm R Upper", "parentId": "torso", "inheritPerspective": true, "pivot": { "x": 536, "y": 760 },
       "bindings": [
-        { "param": "ParamArmRA", "property": "rotation", "inputRange": [-1, 1], "outputRange": [25, -25], "easing": "smooth" },
-        { "param": "ParamBreath", "property": "ty", "inputRange": [0, 1], "outputRange": [0, -3] }
+        { "param": "ParamArmRA", "property": "rotation", "inputRange": [-1, 1], "outputRange": [25, -25], "easing": "smooth" }
       ] },
     { "id": "arm_r_lower", "name": "Arm R Lower", "parentId": "arm_r_upper", "pivot": { "x": 456, "y": 1040 },
       "bindings": [
@@ -67,7 +64,7 @@
       "boneId": "torso", "meshGrid": [10, 12], "defaultVisible": true,
       "bindings": [ { "param": "ParamBreath", "property": "breatheExpand", "inputRange": [0, 1], "outputRange": [0, 0.04], "easing": "smooth" } ] },
     { "id": "neck", "cubismId": "ArtMeshNeck", "name": "Neck", "group": "Body", "src": "layers/neck.png",
-      "zIndex": 60, "depth": 0.05, "bbox": { "x": 690, "y": 560, "width": 160, "height": 160 }, "pivot": { "x": 768, "y": 640 },
+      "zIndex": 60, "depth": 0.0, "bbox": { "x": 690, "y": 560, "width": 160, "height": 160 }, "pivot": { "x": 768, "y": 640 },
       "boneId": "neck", "meshGrid": [4, 4], "defaultVisible": true, "bindings": [] },
     { "id": "face_base", "cubismId": "ArtMeshFace", "name": "Face", "group": "Face", "src": "layers/face_base.png",
       "zIndex": 70, "depth": 0.3, "bbox": { "x": 580, "y": 220, "width": 380, "height": 440 }, "pivot": { "x": 768, "y": 600 },

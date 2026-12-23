@@ -154,6 +154,7 @@ class Context:
         self._has_alpha: dict[str, bool] = {}
         self.layer_alpha: dict[str, np.ndarray] = {}
         self.dehalo_counts: dict[str, int] = {}
+        self.post_feather_applied: set[str] = set()
         self.warnings: list[str] = []
         self.current_source = ""
         self.shape: tuple[int, int] | None = None
@@ -216,6 +217,115 @@ class Context:
         if key not in self._alpha:
             self._alpha[key] = extract_fg_alpha(rgb, self.bg_thresh)
         return self._alpha[key]
+
+
+def _parse_finite_num(value: object, layer_id: str, field: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise PlanError(f"layer {layer_id}: {field} must be a finite number, got {value!r}")
+    fv = float(value)
+    if not np.isfinite(fv):
+        raise PlanError(f"layer {layer_id}: {field} must be finite")
+    return fv
+
+
+def apply_post_feather(rgba: np.ndarray, cfg: object, ctx: Context, layer_id: str) -> np.ndarray:
+    """Apply interior joint feathering strictly to alpha AFTER white-bg decontamination & outer dehalo.
+
+    Decouples interior joint alpha ramps from white-background decontamination so pink/colored
+    sleeves and limbs never darken along feathered elbow/knee/waist cuts.
+    """
+    if cfg is None or cfg is False:
+        return rgba
+    h, w = rgba.shape[:2]
+    alpha = rgba[:, :, 3].astype(np.float32) / 255.0
+
+    if isinstance(cfg, (int, float)) and not isinstance(cfg, bool):
+        sigma = _parse_finite_num(cfg, layer_id, "postFeather")
+        if sigma < 0.0:
+            raise PlanError(f"layer {layer_id}: postFeather sigma must be >= 0")
+        if sigma == 0.0:
+            return rgba
+        alpha = np.clip(np.minimum(alpha, cv2.GaussianBlur(alpha, (0, 0), sigma) * 1.02), 0.0, 1.0)
+        out = rgba.copy()
+        out[:, :, 3] = np.clip(np.round(alpha * 255.0), 0, 255).astype(np.uint8)
+        return bleed_transparent_rgb(out) if bool((out[:, :, 3] == 0).any()) else out
+
+    items = cfg if isinstance(cfg, list) else [cfg]
+    if not items:
+        return rgba
+
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    applied_any = False
+    for idx, raw in enumerate(items):
+        if not isinstance(raw, dict):
+            raise PlanError(f"layer {layer_id}: postFeather[{idx}] must be an object or positive number")
+        ptype = str(raw.get("type") or ("linear" if any(k in raw for k in ("edge", "axis", "from", "to", "cut")) else "")).strip().lower()
+        if ptype == "linear":
+            edge = str(raw.get("edge") or "").strip().lower()
+            if edge:
+                if edge not in ("bottom", "top", "left", "right"):
+                    raise PlanError(f"layer {layer_id}: postFeather[{idx}].edge must be bottom|top|left|right")
+                cut_val = _parse_finite_num(raw.get("cut"), layer_id, f"postFeather[{idx}].cut")
+                width_raw = raw.get("px", raw.get("width"))
+                width_val = _parse_finite_num(width_raw, layer_id, f"postFeather[{idx}].px")
+                if width_val <= 0.0:
+                    raise PlanError(f"layer {layer_id}: postFeather[{idx}].px must be > 0")
+                if edge == "bottom":
+                    axis, f_val, t_val = "y", cut_val - width_val, cut_val
+                elif edge == "top":
+                    axis, f_val, t_val = "y", cut_val + width_val, cut_val
+                elif edge == "right":
+                    axis, f_val, t_val = "x", cut_val - width_val, cut_val
+                else:
+                    axis, f_val, t_val = "x", cut_val + width_val, cut_val
+            else:
+                axis = str(raw.get("axis", "y")).strip().lower()
+                if axis not in ("x", "y"):
+                    raise PlanError(f"layer {layer_id}: postFeather[{idx}].axis must be 'x' or 'y'")
+                f_val = _parse_finite_num(raw.get("from", raw.get("start")), layer_id, f"postFeather[{idx}].from")
+                t_val = _parse_finite_num(raw.get("to", raw.get("end")), layer_id, f"postFeather[{idx}].to")
+                if abs(t_val - f_val) < 1e-6:
+                    raise PlanError(f"layer {layer_id}: postFeather[{idx}] from/to must differ")
+
+            coord = yy if axis == "y" else xx
+            t = np.clip((coord - f_val) / (t_val - f_val), 0.0, 1.0)
+            easing = str(raw.get("easing", "smooth")).strip().lower()
+            if easing not in ("smooth", "linear"):
+                raise PlanError(f"layer {layer_id}: postFeather[{idx}].easing must be 'smooth' or 'linear'")
+            fade = (1.0 - (t * t * (3.0 - 2.0 * t))) if easing == "smooth" else (1.0 - t)
+            if "within" in raw and raw["within"] is not None:
+                within = render_mask(raw["within"], (h, w), ctx)
+                mult = 1.0 - within * (1.0 - fade)
+            else:
+                mult = fade
+            alpha *= mult
+            applied_any = True
+        elif ptype == "inward":
+            sigma = _parse_finite_num(raw.get("sigma", raw.get("feather", 0.0)), layer_id, f"postFeather[{idx}].sigma")
+            if sigma < 0.0:
+                raise PlanError(f"layer {layer_id}: postFeather[{idx}].sigma must be >= 0")
+            if sigma > 0.0:
+                alpha = np.clip(np.minimum(alpha, cv2.GaussianBlur(alpha, (0, 0), sigma) * 1.02), 0.0, 1.0)
+                applied_any = True
+        elif ptype == "mask":
+            m_spec = raw.get("mask")
+            if not isinstance(m_spec, dict):
+                raise PlanError(f"layer {layer_id}: postFeather[{idx}].mask must be a mask spec object")
+            alpha *= render_mask(m_spec, (h, w), ctx)
+            applied_any = True
+        elif ptype in ("polygon", "rect", "ellipse", "image", "diff", "union", "intersect"):
+            alpha *= render_mask(raw, (h, w), ctx)
+            applied_any = True
+        else:
+            raise PlanError(f"layer {layer_id}: unknown postFeather[{idx}].type {ptype!r}")
+
+    if not applied_any:
+        return rgba
+    out = rgba.copy()
+    out[:, :, 3] = np.clip(np.round(np.clip(alpha, 0.0, 1.0) * 255.0), 0, 255).astype(np.uint8)
+    if bool((out[:, :, 3] == 0).any()):
+        out = bleed_transparent_rgb(out)
+    return out
 
 
 def slice_layer(spec: dict, ctx: Context, defaults: dict) -> tuple[np.ndarray, int]:
@@ -356,6 +466,11 @@ def slice_layer(spec: dict, ctx: Context, defaults: dict) -> tuple[np.ndarray, i
         rgba, dehalo_px = dehalo_white_outer_edge(rgba)
         if dehalo_px > 0:
             ctx.dehalo_counts[spec["id"]] = dehalo_px
+
+    post_feather_cfg = opt.get("postFeather")
+    if post_feather_cfg is not None and post_feather_cfg is not False:
+        rgba = apply_post_feather(rgba, post_feather_cfg, ctx, str(spec["id"]))
+        ctx.post_feather_applied.add(str(spec["id"]))
 
     split_side = opt.get("splitSide")
     if split_side is not None:
@@ -613,6 +728,7 @@ def main() -> int:
                     "bbox": bbox,
                     "cavitiesPunched": punched,
                     **({"whiteEdgeDehaloPx": dehalo_px} if dehalo_px > 0 else {}),
+                    **({"postFeatherApplied": True} if spec["id"] in ctx.post_feather_applied else {}),
                     **refine_meta,
                 }
             )

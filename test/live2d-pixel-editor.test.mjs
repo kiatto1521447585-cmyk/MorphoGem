@@ -500,6 +500,139 @@ test('alphaClean replaces semi-transparent white outer fringe RGB with adjacent 
   assert.deepEqual(Array.from(buf.subarray((2 * w + 3) * 4, (2 * w + 3) * 4 + 4)), [118, 26, 44, 255]);
 });
 
+test('alphaClean removes outermost 1px dark-outline mid-gray burr (lum 65..140) without chewing 2px outline or inner pink fill', () => {
+  // 18x16 patch with a fully enclosed shape (2px dark wine-red outline wrapping pink fill + outermost 1px burr):
+  // - outside x=2..15, y=2..13: transparent (alpha=0)
+  // - perimeter ring x=2..15, y=2..13: outermost 1px gray-purple burr [118, 98, 108, 255] (lum=105.12 in 65..140, sat=20)
+  // - inner 2px dark wine-red outline E = [40, 12, 20, 255] (nLum=21.28 < 68) on x=3..14, y=3..12
+  // - interior pink fill [246, 178, 196, 255] on x=5..12, y=5..10 (strictly wrapped by 2px outline on all sides!)
+  const w = 18, h = 16;
+  const buf = new Uint8ClampedArray(w * h * 4);
+  const setPx = (x, y, px) => buf.set(px, (y * w + x) * 4);
+  for (let y = 2; y <= 13; y++) {
+    for (let x = 2; x <= 15; x++) setPx(x, y, [118, 98, 108, 255]);
+  }
+  for (let y = 3; y <= 12; y++) {
+    for (let x = 3; x <= 14; x++) setPx(x, y, [40, 12, 20, 255]);
+  }
+  for (let y = 5; y <= 10; y++) {
+    for (let x = 5; x <= 12; x++) setPx(x, y, [246, 178, 196, 255]);
+  }
+  // Place a 2px-deep mid-gray pixel inside the right outline (x=13, y=7 -> 2px from x=16 transparent, 1px from x=14 outline)
+  setPx(13, 7, [118, 98, 108, 255]);
+
+  // Brush 1 full pass over the entire wrapped shape
+  applyBrushDab(buf, w, h, { x: 8.5, y: 7.5, radius: 12, opacity: 1, hardness: 1, mode: 'alphaClean' });
+
+  // 1. Outermost 1px burr (x=2, y=7) converted to semi-transparent dark wine-red E
+  const cleaned = Array.from(buf.subarray((7 * w + 2) * 4, (7 * w + 2) * 4 + 4));
+  assert.deepEqual(cleaned.slice(0, 3), [40, 12, 20]);
+  const nLum = 0.299 * 40 + 0.587 * 12 + 0.114 * 20;
+  const lum = 0.299 * 118 + 0.587 * 98 + 0.114 * 108;
+  const expectedA = Math.round(255 * (1 - (lum - nLum) / (255 - nLum)));
+  assert.ok(Math.abs(cleaned[3] - expectedA) <= 2, `expected physical AA alpha ~${expectedA}, got ${cleaned[3]}`);
+  // Composited over #141A28 (20, 26, 40) must have luma < 65
+  const a = cleaned[3] / 255;
+  const cr = cleaned[0] * a + 20 * (1 - a);
+  const cg = cleaned[1] * a + 26 * (1 - a);
+  const cb = cleaned[2] * a + 40 * (1 - a);
+  const compLuma = 0.299 * cr + 0.587 * cg + 0.114 * cb;
+  assert.ok(compLuma < 65, `expected composited luma < 65 over #141A28, got ${compLuma.toFixed(2)}`);
+
+  // 2. 2px dark outline untouched
+  assert.deepEqual(Array.from(buf.subarray((7 * w + 3) * 4, (7 * w + 3) * 4 + 4)), [40, 12, 20, 255]);
+  assert.deepEqual(Array.from(buf.subarray((7 * w + 4) * 4, (7 * w + 4) * 4 + 4)), [40, 12, 20, 255]);
+
+  // 3. Inner pink fill: 0 pixels affected
+  for (let y = 5; y <= 10; y++) {
+    for (let x = 5; x <= 12; x++) {
+      assert.deepEqual(Array.from(buf.subarray((y * w + x) * 4, (y * w + x) * 4 + 4)), [246, 178, 196, 255]);
+    }
+  }
+
+  // 4. 2px-deep mid-gray shading at (13, 7) untouched (strict 1px boundary rule)
+  assert.deepEqual(Array.from(buf.subarray((7 * w + 13) * 4, (7 * w + 13) * 4 + 4)), [118, 98, 108, 255]);
+
+  // 5. Second separate stroke pass does not chew through already-cleaned edge, 2px outline, or inner fill
+  const afterPass1 = buf.slice();
+  applyBrushDab(buf, w, h, { x: 8.5, y: 7.5, radius: 12, opacity: 1, hardness: 1, mode: 'alphaClean' });
+  assert.deepEqual(buf, afterPass1);
+});
+
+test('updateHeadMorphViewTexture hot-swaps bare-head view texture, deletes old GPU texture, and marks composite dirty', () => {
+  const { renderer, deleted, premultiply, gl } = rendererFixture();
+  const oldTex = { id: 'old-left' };
+  let invalidated = 0;
+  renderer.headMorph = {
+    dirtyComposite: false,
+    invalidateComposite() {
+      invalidated++;
+      this.dirtyComposite = true;
+    },
+  };
+  renderer.headMorphGpu = {
+    views: {
+      front: { tex: { id: 'front' } },
+      left: { tex: oldTex },
+    },
+  };
+  assert.equal(renderer.updateHeadMorphViewTexture('missing', {}), false);
+  assert.equal(renderer.updateHeadMorphViewTexture('left', {}), true);
+  assert.equal(invalidated, 1);
+  assert.equal(renderer.headMorph.dirtyComposite, true);
+  assert.notEqual(renderer.headMorphGpu.views.left.tex, oldTex);
+  assert.deepEqual(deleted, [oldTex]);
+  assert.deepEqual(premultiply, [true, false]);
+
+  // Upload error keeps existing texture intact and cleans up failed texture allocation
+  const goodTex = renderer.headMorphGpu.views.left.tex;
+  gl.texImage2D = () => { throw new Error('head view upload failed'); };
+  assert.throws(() => renderer.updateHeadMorphViewTexture('left', {}), /head view upload failed/);
+  assert.equal(renderer.headMorphGpu.views.left.tex, goodTex);
+  assert.equal(deleted.length, 2);
+});
+
+test('writeRigEdits persists edited multiview head PNGs into mgem archive and viewDocs digests', async () => {
+  const f = await projectFixture();
+  const png = async n => new Uint8Array(await (await encodeStraightPng({
+    width: 1, height: 1, data: rgba(n, 20, 30, 255),
+  })).arrayBuffer());
+  const addDoc = async (path, bytes) => {
+    f.files.set(path, bytes);
+    const doc = { path, sha256: await sha256(bytes) };
+    f.project.documents.push(doc);
+    return { ...doc };
+  };
+  const hmFront = await addDoc('documents/node-graph/rig/multiview/head_front.png', await png(11));
+  const hmLeft = await addDoc('documents/node-graph/rig/multiview/head_left.png', await png(22));
+  const hmJson = await addDoc('documents/node-graph/rig/multiview/head_morph.json', new TextEncoder().encode(JSON.stringify({
+    frontSrc: 'multiview/head_front.png',
+    views: { left: { src: 'multiview/head_left.png', fwdFlow: [0, 0, 0, 0, 0, 0, 0, 0] } },
+  })));
+  f.layersNode.data.multiView = { headMorphDoc: hmJson, viewDocs: { front: hmFront, left: hmLeft } };
+  f.rigNode.data.headMorphDoc = hmJson;
+  f.source.headMorphPath = hmJson.path;
+  f.source.headMorphViewPathByKey = new Map([['front', hmFront.path], ['left', hmLeft.path]]);
+
+  const newLeftPng = await png(99);
+  const updated = await writeRigEdits({
+    ...f,
+    editedLayerPngs: new Map(),
+    editedHeadMorphPngs: new Map([['left', newLeftPng]]),
+  });
+  const expectedDigest = await sha256(newLeftPng);
+  assert.equal(f.files.get(hmLeft.path), newLeftPng);
+  assert.equal(f.layersNode.data.multiView.viewDocs.left.sha256, expectedDigest);
+  assert.equal(f.project.documents.find(d => d.path === hmLeft.path).sha256, expectedDigest);
+  assert.ok(updated.stamp.includes(expectedDigest));
+
+  pruneUnusedGraphDocuments(f.project, f.files);
+  assert.ok(f.files.has(hmLeft.path));
+  const packed = await packProject(f.project, f.files);
+  const reopened = await unpackProject(packed.bytes);
+  assert.deepEqual([...reopened.files.get(hmLeft.path)], [...newLeftPng]);
+});
+
 test('editor UI has bilingual labels and no HTML injection sinks', async () => {
   const src = await readFile(new URL('../public/live2d/pixel-editor.mjs', import.meta.url), 'utf8');
   assert.doesNotMatch(src, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);

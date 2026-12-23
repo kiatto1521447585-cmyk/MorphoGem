@@ -311,7 +311,7 @@ function mockScene() {
   }, {get: (obj, key) => obj[key] ?? (/^[A-Z]/.test(key) ? key : () => {})});
   const canvas = {width: 10, height: 10};
   const target = name => ({...canvas, fbo: name, tex: name + '-texture'});
-  const layerEntries = ['mask', 'eye_r_lash', 'hair_front'].map((id, zIndex) => {
+  const layerEntries = ['mask', 'eye_r_lash', 'brow_r', 'hair_front'].map((id, zIndex) => {
     const bbox = {x: 0, y: 0, ...canvas};
     const mesh = buildGrid(bbox, 1, 1);
     return {
@@ -325,6 +325,7 @@ function mockScene() {
     gl, canvas, layerEntries, rig: {canvas, bones: []}, defaults: {}, zoom: 1, panX: 0, panY: 0,
     layerById: new Map(layerEntries.map(e => [e.layer.id, e])), hiddenLayers: new Set(), regions: new Map(),
     debugChannel: 'color', tempLayerOpacities: new Map(), lighting: {}, seeThroughEnabled: true,
+    seeThroughBrowStrength: 0.68, seeThroughLashStrength: 0.0,
     uLayer: {uMode: 'mode'}, uLight: {}, uLine: {}, clipMaskTarget: target('clip'),
     shadowCastTarget: target('cast'), shadowRecvTarget: target('recv'), sceneTarget: target('scene'),
   });
@@ -345,14 +346,29 @@ test('Alt picker uses the final texel and the deformed clip mask including Solo 
   assert.deepEqual(renderer.pickLayersAtCanvasPoint(8, 5), []);
 });
 
-test('see-through binds hair coverage separately from eyelash clip, then releases all texture units', () => {
+test('see-through defaults to brow-only, opts into lashes cleanly, and releases all texture units', () => {
   const {renderer, draws, textures} = mockScene();
+  // Default: seeThroughEnabled=true, brow=0.68, lash=0.0 -> ONLY brow_r overlays hair_front (no lash ghost streak!)
   renderer.render();
   assert.ok(draws.some(d => d.fbo === 'recv' && d.vao === 'hair_front'));
   assert.deepEqual(draws.filter(d => d.mode === 5), [
-    {fbo: null, vao: 'eye_r_lash', mode: 5, hairMask: 'recv-texture'},
+    {fbo: null, vao: 'brow_r', mode: 5, hairMask: 'recv-texture'},
   ]);
   assert.ok([...textures.values()].every(tex => tex === null));
+
+  // Enabling optional lash see-through restores 0.28 eyelash pass with clip mask separated from hair coverage
+  draws.length = 0;
+  renderer.setSeeThroughLash(true);
+  assert.equal(renderer.getSeeThroughLash(), true);
+  assert.equal(renderer.getSeeThroughStrengths().lash, 0.28);
+  renderer.render();
+  assert.deepEqual(draws.filter(d => d.mode === 5), [
+    {fbo: null, vao: 'eye_r_lash', mode: 5, hairMask: 'recv-texture'},
+    {fbo: null, vao: 'brow_r', mode: 5, hairMask: 'recv-texture'},
+  ]);
+  assert.ok([...textures.values()].every(tex => tex === null));
+
+  // Disabling main see-through toggle turns off both brows and lashes across all channels
   for (const channel of ['depth', 'normals', 'color']) {
     draws.length = 0;
     renderer.setDebugChannel(channel);
@@ -522,4 +538,55 @@ test('selectSoloInspectionTargets picks core layers, adds 3x jaw close-up, and s
   );
   assert.match(targets[1].label, /jaw/i);
   assert.ok(targets[1].zoom >= 2.8);
+});
+
+test('neck with inheritPerspective stays locked (< 0.5px drift) to torso collar at ParamBodyAngleX = +-10', () => {
+  const makeRig = (inheritNeck) => ({
+    bones: [
+      {
+        id: 'torso',
+        parentId: null,
+        pivot: {x: 768, y: 1120},
+        bindings: [
+          {param: 'ParamBodyAngleX', property: 'perspectiveX', inputRange: [-10, 10], outputRange: [-0.12, 0.12]},
+          {param: 'ParamBodyAngleY', property: 'perspectiveY', inputRange: [-10, 10], outputRange: [-0.08, 0.08]},
+          {param: 'ParamBreath', property: 'ty', inputRange: [0, 1], outputRange: [0, -3]},
+        ],
+      },
+      {
+        id: 'neck',
+        parentId: 'torso',
+        inheritPerspective: inheritNeck,
+        pivot: {x: 768, y: 640},
+        bindings: [],
+      },
+    ],
+    layers: [
+      {id: 'torso', boneId: 'torso', depth: 0.0, bbox: {x: 520, y: 640, width: 500, height: 600}, pivot: {x: 768, y: 1120}},
+      {id: 'neck', boneId: 'neck', depth: 0.0, bbox: {x: 690, y: 560, width: 160, height: 160}, pivot: {x: 768, y: 640}},
+    ],
+  });
+
+  const evalJunctionDrift = (inheritNeck, bodyX) => {
+    const rig = makeRig(inheritNeck);
+    const defaults = {ParamBodyAngleX: 0, ParamBodyAngleY: 0, ParamBreath: 0};
+    const vals = {ParamBodyAngleX: bodyX, ParamBodyAngleY: 0, ParamBreath: 1};
+    const bones = evaluateBones(rig.bones, vals, defaults);
+    const regs = boneRegions(rig.layers, rig.bones);
+    const sharedPt = new Float32Array([720, 680]);
+    const outTorso = new Float32Array(2);
+    const outNeck = new Float32Array(2);
+    const torsoCh = evaluateChannels([], vals, defaults, regs.get('torso').height);
+    const neckCh = evaluateChannels([], vals, defaults, regs.get('neck').height);
+    deformLayer({layer: rig.layers[0], depth: 0, channels: torsoCh, bone: bones.get('torso'), region: regs.get('torso')}, sharedPt, outTorso);
+    deformLayer({layer: rig.layers[1], depth: 0, channels: neckCh, bone: bones.get('neck'), region: regs.get('neck')}, sharedPt, outNeck);
+    return Math.hypot(outNeck[0] - outTorso[0], outNeck[1] - outTorso[1]);
+  };
+
+  for (const angle of [-10, 10]) {
+    const syncedDrift = evalJunctionDrift(true, angle);
+    const unsyncedDrift = evalJunctionDrift(false, angle);
+    assert.ok(syncedDrift < 0.5, `expected synced neck/collar drift < 0.5px at angle=${angle}, got ${syncedDrift}`);
+    assert.ok(unsyncedDrift > 3.0, `expected unsynced neck/collar drift > 3px at angle=${angle}, got ${unsyncedDrift}`);
+  }
 });

@@ -512,6 +512,8 @@ function buildAllPointIndices(cols, rows) {
 const FRONT_HAIR_RE = /^(hair_front|hair_bangs|front_hair|hair_side_[lr]|side_hair_[lr]|bangs)/i;
 const EYE_LASH_RE = /^(eye_[lr]_(?:eye)?lash|eye_[lr]_upper_lid|eyelash|lash)/i;
 const BROW_RE = /^(brow_[lr]|eyebrow)/i;
+const DEFAULT_SEE_THROUGH_BROW_STRENGTH = 0.68;
+const DEFAULT_SEE_THROUGH_LASH_STRENGTH = 0.28;
 
 // Spherical eye parallax & decoupled catchlight lag classification patterns
 const EYE_HIGHLIGHT_RE = /^(?:eye_[lr]_(?:highlight|catchlight|sparkle|shine)|(?:highlight|catchlight|eye_highlight)_[lr]|eye_highlight)$/i;
@@ -1043,8 +1045,10 @@ export class WebGL2Live2DRenderer {
     this.soloLayerId = null;
     this.tempLayerOpacities = new Map();
 
-    // Toggleable see-through front-hair translucent overlay pass
+    // Toggleable see-through front-hair translucent overlay pass (brow-only by default; lashes opt-in)
     this.seeThroughEnabled = true;
+    this.seeThroughBrowStrength = DEFAULT_SEE_THROUGH_BROW_STRENGTH;
+    this.seeThroughLashStrength = 0.0;
 
     // Spherical eye parallax + damped catchlight lag (active even with 2.5D lighting off)
     this.eyeParallaxEnabled = true;
@@ -1349,6 +1353,24 @@ export class WebGL2Live2DRenderer {
     return true;
   }
 
+  /** Replace one multi-view bare-head texture (`front`/`left`/`right`/`up`/`down`) and trigger recomposite. */
+  updateHeadMorphViewTexture(viewName, imageSource) {
+    const viewKey = String(viewName || '').trim();
+    const viewGpu = this.headMorphGpu?.views?.[viewKey];
+    if (!this.headMorph || !viewGpu || !imageSource) return false;
+    const gl = this.gl;
+    if (gl.isContextLost?.()) return false;
+    const tex = createTextureFromImage(gl, imageSource, { mipmap: true, premultiply: true });
+    if (viewGpu.tex) gl.deleteTexture(viewGpu.tex);
+    viewGpu.tex = tex;
+    if (typeof this.headMorph.invalidateComposite === 'function') {
+      this.headMorph.invalidateComposite();
+    } else {
+      this.headMorph.dirtyComposite = true;
+    }
+    return true;
+  }
+
   setLayerPreviewOverrides({ soloLayerId, opacityMultipliers } = {}) {
     if (soloLayerId !== undefined) {
       this.soloLayerId = typeof soloLayerId === 'string' && soloLayerId.length > 0 ? soloLayerId : null;
@@ -1381,6 +1403,33 @@ export class WebGL2Live2DRenderer {
 
   getSeeThrough() {
     return this.seeThroughEnabled;
+  }
+
+  setSeeThroughLash(enabled) {
+    this.seeThroughLashStrength = enabled ? DEFAULT_SEE_THROUGH_LASH_STRENGTH : 0.0;
+  }
+
+  getSeeThroughLash() {
+    return (Number(this.seeThroughLashStrength) || 0) > 0.001;
+  }
+
+  setSeeThroughStrengths({ brow, lash } = {}) {
+    if (brow !== undefined && Number.isFinite(Number(brow))) {
+      this.seeThroughBrowStrength = clamp(Number(brow), 0, 1);
+    }
+    if (lash !== undefined && Number.isFinite(Number(lash))) {
+      this.seeThroughLashStrength = clamp(Number(lash), 0, 1);
+    }
+  }
+
+  getSeeThroughStrengths() {
+    const brow = Number.isFinite(this.seeThroughBrowStrength)
+      ? clamp(this.seeThroughBrowStrength, 0, 1)
+      : DEFAULT_SEE_THROUGH_BROW_STRENGTH;
+    const lash = Number.isFinite(this.seeThroughLashStrength)
+      ? clamp(this.seeThroughLashStrength, 0, 1)
+      : 0.0;
+    return { brow, lash };
   }
 
   setDebugChannel(ch) {
@@ -2136,6 +2185,7 @@ export class WebGL2Live2DRenderer {
     // Reuse shadow scratch space after all shadows. A global z test alone would
     // darken exposed brows, even when the bangs are transparent at that pixel.
     if (this.seeThroughEnabled && debugChannel === 'color' && !this.soloLayerId) {
+      const { brow: browStrength, lash: lashStrength } = this.getSeeThroughStrengths();
       const hair = this.layerEntries.filter(e => e.lastVisible && FRONT_HAIR_RE.test(e.layer.id));
       const drawOverlay = (entry, dest, strength, mode) => {
         this._unbindTextures();
@@ -2170,8 +2220,10 @@ export class WebGL2Live2DRenderer {
       for (const entry of this.layerEntries) {
         if (!entry.lastVisible || !hair.length) continue;
         const {id, zIndex} = entry.layer;
-        const strength = BROW_RE.test(id) ? 0.68 : EYE_LASH_RE.test(id) && !/lower/i.test(id) ? 0.28 : 0;
-        if (!strength) continue;
+        const strength = BROW_RE.test(id)
+          ? browStrength
+          : (EYE_LASH_RE.test(id) && !/lower/i.test(id) ? lashStrength : 0);
+        if (!(strength > 0.001)) continue;
         const first = hair.findIndex(h => (h.layer.zIndex ?? 0) > (zIndex ?? 0));
         if (first < 0) continue;
         if (first !== firstHair) {
