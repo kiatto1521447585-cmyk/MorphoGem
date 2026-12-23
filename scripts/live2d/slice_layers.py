@@ -52,15 +52,20 @@ from k2d_imaging import (  # noqa: E402
     apply_joint_seam_blend,
     bleed_transparent_rgb,
     configure_stdio_utf8,
+    decontaminate_chroma,
     dehalo_white_outer_edge,
+    detect_border_chroma_color,
     detect_fake_checkerboard,
     extend_underlap_edt,
+    extract_chroma_alpha,
     extract_diff_patch,
     extract_fg_alpha,
     load_rgb,
     make_rgba,
     on_background,
+    parse_hex_rgb,
     punch_cavities,
+    punch_chroma_cavities,
     purify_sclera,
     restore_visible_from_orig,
     save_rgba,
@@ -154,6 +159,7 @@ class Context:
         self._has_alpha: dict[str, bool] = {}
         self.layer_alpha: dict[str, np.ndarray] = {}
         self.dehalo_counts: dict[str, int] = {}
+        self.chroma_meta: dict[str, dict] = {}
         self.post_feather_applied: set[str] = set()
         self.warnings: list[str] = []
         self.current_source = ""
@@ -337,6 +343,14 @@ def slice_layer(spec: dict, ctx: Context, defaults: dict) -> tuple[np.ndarray, i
     rgb = ctx.source(key)
     shape = rgb.shape[:2]
 
+    bg_mode = str(opt.get("bgMode") or "white").strip().lower()
+    if bg_mode not in ("white", "chroma"):
+        raise PlanError(f"layer {spec['id']}: invalid bgMode {bg_mode!r} (expected 'white' or 'chroma')")
+    chroma_key_rgb: tuple[int, int, int] | None = None
+    chroma_tol_low = 38.0
+    chroma_tol_high = 92.0
+    despill_strength = 0.85
+
     is_diff_patch = False
     if opt.get("diffFrom"):
         base_key = str(opt["diffFrom"])
@@ -359,7 +373,35 @@ def slice_layer(spec: dict, ctx: Context, defaults: dict) -> tuple[np.ndarray, i
         is_diff_patch = True
     else:
         rgb_work = rgb
-        alpha = ctx.fg_alpha(key).copy() if opt.get("useSourceAlpha", True) else np.ones(shape, dtype=np.float32)
+        if not opt.get("useSourceAlpha", True):
+            alpha = np.ones(shape, dtype=np.float32)
+        elif bg_mode == "chroma" and not ctx._has_alpha.get(key, False):
+            raw_col = opt.get("bgColor", opt.get("chromaColor", "auto"))
+            chroma_tol_low = _parse_finite_num(opt.get("chromaTolLow", 38.0), str(spec["id"]), "chromaTolLow")
+            chroma_tol_high = _parse_finite_num(opt.get("chromaTolHigh", 92.0), str(spec["id"]), "chromaTolHigh")
+            despill_strength = _parse_finite_num(opt.get("despillStrength", 0.85), str(spec["id"]), "despillStrength")
+            if despill_strength < 0.0 or despill_strength > 1.0:
+                raise PlanError(f"layer {spec['id']}: despillStrength must be within [0, 1]")
+            try:
+                if raw_col is None or (isinstance(raw_col, str) and raw_col.strip().lower() in ("", "auto")):
+                    chroma_key_rgb = detect_border_chroma_color(rgb_work)
+                else:
+                    chroma_key_rgb = parse_hex_rgb(raw_col)
+                alpha = extract_chroma_alpha(
+                    rgb_work,
+                    chroma_key_rgb,
+                    tol_low=chroma_tol_low,
+                    tol_high=chroma_tol_high,
+                    border_flood=bool(opt.get("chromaBorderFlood", True)),
+                )
+            except ValueError as exc:
+                raise PlanError(f"layer {spec['id']}: {exc}") from exc
+            ctx.chroma_meta[spec["id"]] = {
+                "bgMode": "chroma",
+                "bgColor": "#{:02X}{:02X}{:02X}".format(*chroma_key_rgb),
+            }
+        else:
+            alpha = ctx.fg_alpha(key).copy()
 
     if "mask" in opt and opt["mask"] is not None:
         alpha *= render_mask(opt["mask"], shape, ctx)
@@ -428,15 +470,27 @@ def slice_layer(spec: dict, ctx: Context, defaults: dict) -> tuple[np.ndarray, i
                 )
             max_area = int(max_area_raw)
         try:
-            alpha, punched = punch_cavities(
-                rgb_work,
-                alpha,
-                min_area=int(opt.get("cavityMinArea", 64)),
-                white_thresh=int(opt.get("cavityWhiteThreshold", 246)),
-                keep=keep,
-                rois=rois,
-                max_area=max_area,
-            )
+            if chroma_key_rgb is not None:
+                alpha, punched = punch_chroma_cavities(
+                    rgb_work,
+                    alpha,
+                    chroma_key_rgb,
+                    tol_low=float(opt.get("cavityChromaTol", chroma_tol_low + 4.0)),
+                    min_area=int(opt.get("cavityMinArea", 64)),
+                    keep=keep,
+                    rois=rois,
+                    max_area=max_area,
+                )
+            else:
+                alpha, punched = punch_cavities(
+                    rgb_work,
+                    alpha,
+                    min_area=int(opt.get("cavityMinArea", 64)),
+                    white_thresh=int(opt.get("cavityWhiteThreshold", 246)),
+                    keep=keep,
+                    rois=rois,
+                    max_area=max_area,
+                )
         except ValueError as exc:
             raise PlanError(f"layer {spec['id']}: {exc}") from exc
 
@@ -447,9 +501,23 @@ def slice_layer(spec: dict, ctx: Context, defaults: dict) -> tuple[np.ndarray, i
     else:
         do_decontam = bool(defaults.get("decontaminate", True))
 
-    rgba = make_rgba(rgb_work, alpha, decontaminate=do_decontam)
-    if not do_decontam and (ctx._has_alpha.get(key, False) or is_diff_patch):
-        rgba = bleed_transparent_rgb(rgba)
+    if chroma_key_rgb is not None:
+        if do_decontam:
+            color_clean = decontaminate_chroma(
+                rgb_work,
+                alpha,
+                chroma_key_rgb,
+                despill_strength=despill_strength,
+            )
+            a_u8 = np.clip(np.round(np.clip(alpha, 0.0, 1.0) * 255.0), 0, 255).astype(np.uint8)
+            rgba = np.dstack([color_clean, a_u8])
+        else:
+            rgba = make_rgba(rgb_work, alpha, decontaminate=False)
+            rgba = bleed_transparent_rgb(rgba)
+    else:
+        rgba = make_rgba(rgb_work, alpha, decontaminate=do_decontam)
+        if not do_decontam and (ctx._has_alpha.get(key, False) or is_diff_patch):
+            rgba = bleed_transparent_rgb(rgba)
 
     if "dehaloWhiteEdge" in spec:
         do_dehalo_white = bool(spec["dehaloWhiteEdge"])
@@ -458,6 +526,7 @@ def slice_layer(spec: dict, ctx: Context, defaults: dict) -> tuple[np.ndarray, i
         do_dehalo_white = bool(
             default_dehalo
             and do_decontam
+            and chroma_key_rgb is None
             and not opt.get("purifySclera")
             and feather <= 0.5
             and not _SKIP_DEHALO_WHITE_RE.search(str(spec.get("id") or ""))
@@ -728,6 +797,7 @@ def main() -> int:
                     "bbox": bbox,
                     "cavitiesPunched": punched,
                     **({"whiteEdgeDehaloPx": dehalo_px} if dehalo_px > 0 else {}),
+                    **(ctx.chroma_meta.get(spec["id"], {})),
                     **({"postFeatherApplied": True} if spec["id"] in ctx.post_feather_applied else {}),
                     **refine_meta,
                 }

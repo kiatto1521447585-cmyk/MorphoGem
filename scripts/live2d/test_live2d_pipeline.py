@@ -3543,9 +3543,146 @@ def test_v3_followup_6items() -> dict:
         eye_after = next(l for l in rig_after["layers"] if l["id"] == "eyelid_skin_r")["bbox"]
         assert json.dumps(eye_after, sort_keys=True) == json.dumps(manual_eyelid_bbox, sort_keys=True)
 
-    print("  PASS v3 follow-up: neck childPerspectiveSync, build_morph TPS smoothing=0.25/52x56/4-way ear 3x strip, dark-outline dehalo + postFeather (<3 luma shift) + --only invariance")
+    # ================= 4. Chroma Key (#0000FF/#00FF00/#FF00FF/auto) + Despill & head->hat childPerspectiveSync =================
+    with tempfile.TemporaryDirectory(prefix="mgem_v3_chroma_") as td:
+        cd = Path(td)
+        (cd / "generated").mkdir()
+        ch, cw = 120, 120
+        # Pure blue #0000FF backdrop with pure-white hat (255,255,255), 1px 50% blue-mixed rim (128,128,255),
+        # interior blue gem (0,0,255) that must stay opaque (not connected to border!), and a trapped blue pocket inside cavityRois.
+        blue_src = np.zeros((ch, cw, 3), dtype=np.uint8)
+        blue_src[:, :] = (0, 0, 255)
+        blue_src[19:101, 19:101] = (128, 128, 255)  # 50% anti-aliased white+blue rim
+        blue_src[20:100, 20:100] = (255, 255, 255)  # pure white hat
+        blue_src[40:56, 40:56] = (0, 0, 255)        # enclosed blue gem (outside cavityRois -> MUST stay opaque!)
+        blue_src[72:88, 72:88] = (0, 0, 255)        # trapped blue ribbon hole (inside cavityRois -> MUST punch transparent!)
+        Image.fromarray(blue_src, "RGB").save(str(cd / "generated" / "white_hat_blue.png"), format="PNG")
+
+        # Pure green #00FF00 backdrop with pure-white ribbon + 50% green AA rim
+        green_src = np.zeros((ch, cw, 3), dtype=np.uint8)
+        green_src[:, :] = (0, 255, 0)
+        green_src[24:96, 24:96] = (128, 255, 128)
+        green_src[25:95, 25:95] = (255, 255, 255)
+        Image.fromarray(green_src, "RGB").save(str(cd / "generated" / "white_ribbon_green.png"), format="PNG")
+
+        cplan = {
+            "sources": {
+                "hat_blue": "generated/white_hat_blue.png",
+                "rib_green": "generated/white_ribbon_green.png",
+            },
+            "defaults": {"pad": 0, "decontaminate": True},
+            "layers": [
+                {
+                    "id": "hat",
+                    "source": "hat_blue",
+                    "bgMode": "chroma",
+                    "bgColor": "#0000FF",
+                    "punchCavities": True,
+                    "cavityMinArea": 32,
+                    "cavityRois": [[68, 68, 92, 92]],
+                },
+                {
+                    "id": "ribbon_white",
+                    "source": "rib_green",
+                    "bgMode": "chroma",
+                    "bgColor": "auto",
+                },
+            ],
+        }
+        (cd / "cut_plan.json").write_text(json.dumps(cplan), encoding="utf-8")
+        rc_ck, out_ck, err_ck = run_cli(
+            LIVE2D_DIR / "slice_layers.py",
+            ["--character-dir", str(cd), "--plan", str(cd / "cut_plan.json")],
+        )
+        assert rc_ck == 0 and "Traceback" not in err_ck, err_ck
+        ck_rep = json.loads(out_ck)
+        assert ck_rep["ok"] is True
+        by_ck = {r["id"]: r for r in ck_rep["layers"]}
+        assert by_ck["hat"]["bgMode"] == "chroma" and by_ck["hat"]["bgColor"] == "#0000FF"
+        assert by_ck["hat"]["cavitiesPunched"] == 1
+        assert by_ck["ribbon_white"]["bgMode"] == "chroma" and by_ck["ribbon_white"]["bgColor"] == "#00FF00"
+
+        def _load_full(lid: str) -> np.ndarray:
+            b = by_ck[lid]["bbox"]
+            with Image.open(cd / "layers" / f"{lid}.png") as im:
+                arr = np.asarray(im.convert("RGBA"), dtype=np.uint8)
+            full = np.zeros((ch, cw, 4), dtype=np.uint8)
+            full[b["y"] : b["y"] + b["height"], b["x"] : b["x"] + b["width"]] = arr
+            return full
+
+        hat_full = _load_full("hat")
+        assert int(hat_full[5, 5, 3]) == 0, "blue backdrop must be transparent"
+        assert tuple(int(v) for v in hat_full[30, 30]) == (255, 255, 255, 255), "pure white hat interior intact"
+        assert tuple(int(v) for v in hat_full[48, 48]) == (0, 0, 255, 255), "interior blue gem must stay opaque & untouched"
+        assert int(hat_full[80, 80, 3]) == 0, "trapped blue pocket inside cavityRois must be punched transparent"
+        # Anti-aliased 50% white+blue rim at (19, 50): smooth semi-transparent alpha & despilled white RGB (no blue halo!)
+        rim_px = hat_full[50, 19]
+        assert 90 <= int(rim_px[3]) <= 165, f"expected smooth AA alpha on blue-screen rim, got {rim_px}"
+        assert int(rim_px[2]) - max(int(rim_px[0]), int(rim_px[1])) <= 8, f"expected despilled white rim, got {rim_px}"
+
+        rib_full = _load_full("ribbon_white")
+        assert int(rib_full[5, 5, 3]) == 0
+        assert tuple(int(v) for v in rib_full[50, 50]) == (255, 255, 255, 255)
+        g_rim = rib_full[50, 24]
+        assert 90 <= int(g_rim[3]) <= 165 and int(g_rim[1]) - max(int(g_rim[0]), int(g_rim[2])) <= 8, g_rim
+
+        # Invalid chroma color raises clean PlanError
+        bad_cplan = {"sources": {"hat_blue": "generated/white_hat_blue.png"}, "layers": [
+            {"id": "hat", "source": "hat_blue", "bgMode": "chroma", "bgColor": "not-a-color"}
+        ]}
+        (cd / "bad_chroma.json").write_text(json.dumps(bad_cplan), encoding="utf-8")
+        rc_bc, out_bc, err_bc = run_cli(
+            LIVE2D_DIR / "slice_layers.py",
+            ["--character-dir", str(cd), "--plan", str(cd / "bad_chroma.json")],
+            expect_ok=False,
+        )
+        assert rc_bc == 1 and "Traceback" not in err_bc and json.loads(out_bc)["ok"] is False
+
+    # head -> hat child bone missing inheritPerspective triggers childPerspectiveSync in audit_rig --strict-stability
+    with tempfile.TemporaryDirectory(prefix="mgem_v3_hat_sync_") as td:
+        hd = Path(td)
+        (hd / "layers").mkdir()
+        px_img = np.zeros((16, 16, 4), dtype=np.uint8)
+        px_img[:, :, :3] = (220, 200, 190)
+        px_img[:, :, 3] = 255
+        hat_rig = json.loads(json.dumps(tpl))
+        for l in hat_rig["layers"]:
+            l["bbox"] = {"x": 8, "y": 8, "width": 16, "height": 16}
+            l["src"] = f"layers/{l['id']}.png"
+        hat_rig["bones"].append({
+            "id": "hat", "name": "Hat", "parentId": "head", "pivot": {"x": 768, "y": 240}, "bindings": [],
+        })
+        hat_rig["layers"].append({
+            "id": "hat", "cubismId": "ArtMeshHat", "name": "Hat", "group": "Headwear",
+            "src": "layers/hat.png", "zIndex": 145, "depth": 0.75,
+            "bbox": {"x": 8, "y": 8, "width": 16, "height": 16}, "pivot": {"x": 768, "y": 240},
+            "boneId": "hat", "meshGrid": [4, 4], "defaultVisible": True, "bindings": [],
+        })
+        for l in hat_rig["layers"]:
+            Image.fromarray(px_img, "RGBA").save(str(hd / l["src"]), format="PNG")
+        (hd / "rig.json").write_text(json.dumps(hat_rig, indent=2), encoding="utf-8")
+        rc_hb, out_hb, err_hb = run_cli(
+            LIVE2D_DIR / "audit_rig.py",
+            ["--character-dir", str(hd), "--strict-stability", "--no-write", "--json"],
+            expect_ok=False,
+        )
+        assert rc_hb == 1 and "Traceback" not in err_hb, err_hb
+        sd_hb = json.loads(out_hb)["stabilityDiagnostics"]
+        assert any(i["childBone"] == "hat" and i.get("headBone") == "head" for i in sd_hb["childPerspectiveSync"]["issues"]), sd_hb["childPerspectiveSync"]
+
+        # Adding inheritPerspective: True to hat bone restores 0 warnings
+        hat_rig["bones"][-1]["inheritPerspective"] = True
+        (hd / "rig.json").write_text(json.dumps(hat_rig, indent=2), encoding="utf-8")
+        rc_hg, out_hg, _ = run_cli(
+            LIVE2D_DIR / "audit_rig.py",
+            ["--character-dir", str(hd), "--strict-stability", "--no-write", "--json"],
+        )
+        assert rc_hg == 0 and json.loads(out_hg)["stabilityDiagnostics"]["warningCount"] == 0
+
+    print("  PASS v3 follow-up: neck+hat childPerspectiveSync, chroma-key+despill, build_morph TPS smoothing/ear 3x strip, dark dehalo + postFeather + --only")
     return {
-        "neckPerspectiveGuard": True,
+        "neckAndHatPerspectiveGuard": True,
+        "chromaKeyDespill": ["#0000FF", "#00FF00"],
         "tpsSmoothing52x56MinDetPositive": True,
         "earVerifyStripDirs": ["left", "right", "up", "down"],
         "postFeatherLumaDelta": "<3",

@@ -404,6 +404,10 @@ TORSO_BONE_RE = re.compile(r"torso|body|chest", re.IGNORECASE)
 ARM_CHILD_RE = re.compile(r"arm|sleeve|cardigan|coat|jacket|shoulder", re.IGNORECASE)
 NECK_CHILD_RE = re.compile(r"neck|collar", re.IGNORECASE)
 HEAD_BONE_RE = re.compile(r"head|face|skull", re.IGNORECASE)
+HEAD_CHILD_ATTACH_RE = re.compile(
+    r"hat|cap|beret|hood|headwear|crown|tiara|headband|hairpin|hair_clip|ribbon|ear|horn|hair|ahoge|acc",
+    re.IGNORECASE,
+)
 DIAGONAL_PAIRS = (("left", "up"), ("left", "down"), ("right", "up"), ("right", "down"))
 
 
@@ -659,40 +663,50 @@ def build_stability_diagnostics(char_dir: Path, rig: dict) -> dict:
             return reg
         return _layer_union_bbox(layers_by_bone.get(bone["id"], []))
 
-    for torso in all_bones:
-        if not TORSO_BONE_RE.search(torso["id"]):
+    for parent_bone in all_bones:
+        is_torso_parent = bool(TORSO_BONE_RE.search(parent_bone["id"]))
+        is_head_parent = bool(HEAD_BONE_RE.search(parent_bone["id"]))
+        if not (is_torso_parent or is_head_parent):
             continue
-        if not _has_prop(torso, ("perspectiveX", "perspectiveY")):
+        if not _has_prop(parent_bone, ("perspectiveX", "perspectiveY")):
             continue
-        torso_layers = layers_by_bone.get(torso["id"], [])
-        torso_depths: list[float] = []
-        for tl in torso_layers:
+        parent_layers = layers_by_bone.get(parent_bone["id"], [])
+        parent_depths: list[float] = []
+        for pl in parent_layers:
             try:
-                torso_depths.append(float(tl.get("depth", 0.0)))
+                parent_depths.append(float(pl.get("depth", 0.0)))
             except (TypeError, ValueError, OverflowError):
-                torso_depths.append(0.0)
-        parent_region = _bone_effective_region(torso)
+                parent_depths.append(0.0)
+        parent_region = _bone_effective_region(parent_bone)
         for child in all_bones:
-            if child.get("parentId") != torso["id"]:
-                continue
-            if HEAD_BONE_RE.search(child["id"]):
+            if child.get("parentId") != parent_bone["id"]:
                 continue
             child_layers = layers_by_bone.get(child["id"], [])
-            is_named_attach = bool(
-                ARM_CHILD_RE.search(child["id"]) or NECK_CHILD_RE.search(child["id"])
-            ) or any(
-                ARM_CHILD_RE.search(str(cl.get("id", ""))) or NECK_CHILD_RE.search(str(cl.get("id", "")))
-                for cl in child_layers
-            )
-            is_torso_attached = is_named_attach or bool(child_layers)
-            if not is_torso_attached:
+            if is_torso_parent:
+                if HEAD_BONE_RE.search(child["id"]):
+                    continue
+                is_named_attach = bool(
+                    ARM_CHILD_RE.search(child["id"]) or NECK_CHILD_RE.search(child["id"])
+                ) or any(
+                    ARM_CHILD_RE.search(str(cl.get("id", ""))) or NECK_CHILD_RE.search(str(cl.get("id", "")))
+                    for cl in child_layers
+                )
+                is_attached = is_named_attach or bool(child_layers)
+                attach_kind = "torso-attached art (arm/sleeve/neck/collar)"
+            else:
+                is_named_attach = bool(HEAD_CHILD_ATTACH_RE.search(child["id"])) or any(
+                    HEAD_CHILD_ATTACH_RE.search(str(cl.get("id", ""))) for cl in child_layers
+                )
+                is_attached = is_named_attach or bool(child_layers)
+                attach_kind = "head-attached art (hat/headwear/ear/hair)"
+            if not is_attached:
                 continue
             if _has_prop(child, ("perspectiveX", "perspectiveY")) or child.get("inheritPerspective") is True:
                 continue
             child_region = _valid_region(child.get("region"))
             region_ok = False
             if child_region is not None:
-                if _regions_close(child_region, _valid_region(torso.get("region"))) or _regions_close(
+                if _regions_close(child_region, _valid_region(parent_bone.get("region"))) or _regions_close(
                     child_region, parent_region
                 ):
                     region_ok = True
@@ -703,13 +717,14 @@ def build_stability_diagnostics(char_dir: Path, rig: dict) -> dict:
                 except (TypeError, ValueError, OverflowError):
                     child_depths.append(0.0)
             depth_diff = 0.0
-            if child_depths and torso_depths:
-                depth_diff = max(abs(a - b) for a in child_depths for b in torso_depths)
+            if child_depths and parent_depths:
+                depth_diff = max(abs(a - b) for a in child_depths for b in parent_depths)
             depth_ok = depth_diff <= 0.08
             if region_ok and depth_ok:
                 continue
             issue = {
-                "torsoBone": torso["id"],
+                "parentBone": parent_bone["id"],
+                **({"torsoBone": parent_bone["id"]} if is_torso_parent else {"headBone": parent_bone["id"]}),
                 "childBone": child["id"],
                 "regionConsistent": bool(region_ok),
                 "depthMaxDiff": round(float(depth_diff), 4),
@@ -722,9 +737,9 @@ def build_stability_diagnostics(char_dir: Path, rig: dict) -> dict:
                 "severity": "warning",
                 "subject": f"bone:{child['id']}",
                 "detail": (
-                    f"child bone '{child['id']}' under torso '{torso['id']}' drives torso-attached art "
-                    f"(arm/sleeve/neck/collar) without perspectiveX/Y bindings or inheritPerspective:true, "
-                    f"and its region/depth is out of sync (regionConsistent={region_ok}, depthMaxDiff={depth_diff:.3f})."
+                    f"child bone '{child['id']}' under '{parent_bone['id']}' drives {attach_kind} "
+                    f"without perspectiveX/Y bindings or inheritPerspective:true, and its region/depth is out of sync "
+                    f"(regionConsistent={region_ok}, depthMaxDiff={depth_diff:.3f})."
                 ),
             })
 

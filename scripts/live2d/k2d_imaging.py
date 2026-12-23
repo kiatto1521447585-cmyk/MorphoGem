@@ -91,6 +91,246 @@ def extract_fg_alpha(rgb: np.ndarray, bg_thresh: int = 244) -> np.ndarray:
     return np.clip(alpha, 0.0, 1.0)
 
 
+_NAMED_CHROMA_COLORS: dict[str, tuple[int, int, int]] = {
+    "blue": (0, 0, 255),
+    "green": (0, 255, 0),
+    "magenta": (255, 0, 255),
+    "cyan": (0, 255, 255),
+    "red": (255, 0, 0),
+    "white": (255, 255, 255),
+}
+
+
+def parse_hex_rgb(color: object) -> tuple[int, int, int]:
+    """Parse a named chroma screen ('blue'/'green'/'magenta'), '#RRGGBB'/'#RGB', or [r, g, b]."""
+    if isinstance(color, str):
+        s = color.strip().lower()
+        if s in _NAMED_CHROMA_COLORS:
+            return _NAMED_CHROMA_COLORS[s]
+        if s.startswith("#"):
+            hx = s[1:]
+            if len(hx) == 3 and all(c in "0123456789abcdef" for c in hx):
+                return (int(hx[0] * 2, 16), int(hx[1] * 2, 16), int(hx[2] * 2, 16))
+            if len(hx) == 6 and all(c in "0123456789abcdef" for c in hx):
+                return (int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16))
+        raise ValueError(f"invalid chroma color {color!r}; expected 'blue'|'green'|'magenta', '#RRGGBB', or [r,g,b]")
+    if isinstance(color, (list, tuple)) and len(color) == 3:
+        vals: list[int] = []
+        for v in color:
+            if isinstance(v, bool) or not isinstance(v, (int, float, np.integer, np.floating)):
+                raise ValueError(f"invalid RGB channel {v!r} in chroma color {color!r}")
+            fv = float(v)
+            if not np.isfinite(fv) or fv < 0.0 or fv > 255.0:
+                raise ValueError(f"RGB channel out of 0..255 in chroma color {color!r}")
+            vals.append(int(round(fv)))
+        return (vals[0], vals[1], vals[2])
+    raise ValueError(f"invalid chroma color {color!r}")
+
+
+def detect_border_chroma_color(rgb: np.ndarray, border_px: int = 2) -> tuple[int, int, int]:
+    """Estimate the dominant chroma screen RGB from the 4 outer border strips of an image."""
+    h, w = rgb.shape[:2]
+    b = max(1, min(int(border_px), h // 2, w // 2))
+    strips = np.concatenate(
+        [
+            rgb[:b, :, :].reshape(-1, 3),
+            rgb[h - b :, :, :].reshape(-1, 3),
+            rgb[:, :b, :].reshape(-1, 3),
+            rgb[:, w - b :, :].reshape(-1, 3),
+        ],
+        axis=0,
+    )
+    med = np.median(strips, axis=0)
+    return (int(round(float(med[0]))), int(round(float(med[1]))), int(round(float(med[2]))))
+
+
+def _classify_chroma_screen(key_rgb: tuple[int, int, int]) -> tuple[str, float]:
+    """Classify dominant primary/secondary key screen ('blue'|'green'|'magenta'|'generic') and strength."""
+    kr, kg, kb = float(key_rgb[0]), float(key_rgb[1]), float(key_rgb[2])
+    if kb >= 160.0 and (kb - max(kr, kg)) >= 70.0:
+        return "blue", max(1.0, kb - max(kr, kg))
+    if kg >= 160.0 and (kg - max(kr, kb)) >= 70.0:
+        return "green", max(1.0, kg - max(kr, kb))
+    if kr >= 160.0 and kb >= 160.0 and (min(kr, kb) - kg) >= 70.0:
+        return "magenta", max(1.0, min(kr, kb) - kg)
+    return "generic", 1.0
+
+
+def extract_chroma_alpha(
+    rgb: np.ndarray,
+    key_rgb: tuple[int, int, int],
+    *,
+    tol_low: float = 38.0,
+    tol_high: float = 92.0,
+    border_flood: bool = True,
+) -> np.ndarray:
+    """Compute soft [0, 1] foreground alpha for artwork on a solid chroma-key backdrop.
+
+    Ideal for white hair, white hats, white collars, and white striped clothing where a
+    pure-white backdrop collides with foreground art. Uses border-connected flood fill so
+    interior clothing/eye colors matching the screen key remain 100% opaque, and physical
+    key-channel spill alpha along the narrow outer anti-aliased transition band.
+    """
+    if tol_low < 0.0 or tol_high <= tol_low:
+        raise ValueError(f"chroma tolerances must satisfy 0 <= tol_low < tol_high, got ({tol_low}, {tol_high})")
+    src = rgb.astype(np.float32)
+    k = np.array(key_rgb, dtype=np.float32)
+    dist = np.linalg.norm(src - k[None, None, :], axis=2)
+
+    is_key = dist <= float(tol_low)
+    if border_flood:
+        _, labels = cv2.connectedComponents(is_key.astype(np.uint8), connectivity=4)
+        border = np.unique(
+            np.concatenate([labels[0, :], labels[-1, :], labels[:, 0], labels[:, -1]])
+        )
+        border = border[border != 0]
+        hard_bg = np.isin(labels, border) & is_key
+    else:
+        hard_bg = is_key
+    hard_fg = ~hard_bg
+
+    fg_u8 = hard_fg.astype(np.uint8)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    eroded = cv2.erode(fg_u8, kernel)
+    dilated = cv2.dilate(fg_u8, kernel)
+    band = (dilated > 0) & (eroded == 0)
+
+    screen_kind, key_strength = _classify_chroma_screen(key_rgb)
+    if screen_kind == "blue":
+        spill = np.maximum(0.0, src[:, :, 2] - np.maximum(src[:, :, 0], src[:, :, 1]))
+        est = np.clip(1.0 - spill / key_strength, 0.0, 1.0)
+    elif screen_kind == "green":
+        spill = np.maximum(0.0, src[:, :, 1] - np.maximum(src[:, :, 0], src[:, :, 2]))
+        est = np.clip(1.0 - spill / key_strength, 0.0, 1.0)
+    elif screen_kind == "magenta":
+        spill = np.maximum(0.0, np.minimum(src[:, :, 0], src[:, :, 2]) - src[:, :, 1])
+        est = np.clip(1.0 - spill / key_strength, 0.0, 1.0)
+    else:
+        est = np.clip((dist - float(tol_low)) / max(1.0, float(tol_high) - float(tol_low)), 0.0, 1.0)
+
+    alpha = fg_u8.astype(np.float32)
+    alpha[band] = np.where(hard_fg[band], est[band], est[band] * 0.85)
+    alpha[hard_bg & ~band] = 0.0
+    # Clear isolated 1px chroma residual pixels adjacent to hard_bg that still have tiny est
+    alpha = np.where(alpha < 0.02, 0.0, alpha)
+    return np.clip(alpha, 0.0, 1.0).astype(np.float32)
+
+
+def decontaminate_chroma(
+    rgb: np.ndarray,
+    alpha: np.ndarray,
+    key_rgb: tuple[int, int, int],
+    *,
+    opaque_at: float = 0.92,
+    despill_strength: float = 0.85,
+    edge_despill_px: int = 3,
+) -> np.ndarray:
+    """Remove chroma-key backdrop color from semi-transparent edges + suppress rim color spill.
+
+    1. Unmixes semi-transparent boundary pixels `(src - (1 - a) * key_rgb) / a` and blends
+       towards nearest opaque foreground RGB via distance transform.
+    2. Suppresses residual key-screen color spill (`despill`) strictly within `edge_despill_px`
+       of transparency so interior blue/green eyes or clothing keep 100% original hue.
+    3. Bleeds nearest opaque foreground RGB into fully transparent pixels for halo-free filtering.
+    """
+    src = rgb.astype(np.float32)
+    k = np.array(key_rgb, dtype=np.float32)
+    opaque = (alpha >= float(opaque_at)).astype(np.uint8)
+    if int(opaque.sum()) == 0:
+        return rgb.copy()
+    _, labels = cv2.distanceTransformWithLabels(
+        1 - opaque, cv2.DIST_L2, 3, labelType=cv2.DIST_LABEL_PIXEL
+    )
+    oy, ox = np.where(opaque > 0)
+    idx = np.clip(labels - 1, 0, len(oy) - 1)
+    nearest = src[oy[idx], ox[idx]]
+
+    a3 = alpha[:, :, None]
+    unmixed = np.clip((src - (1.0 - a3) * k[None, None, :]) / np.maximum(a3, 0.08), 0.0, 255.0)
+    w_near = np.clip((float(opaque_at) - alpha) / 0.85, 0.0, 1.0)[:, :, None] * 0.45 + 0.12
+    blended = nearest * w_near + unmixed * (1.0 - w_near)
+
+    out = src.copy()
+    edge = (alpha > 0.01) & (alpha < float(opaque_at))
+    out[edge] = blended[edge]
+
+    # Localized outer-rim spill suppression (never modifies deep interior pixels!)
+    ds = float(np.clip(despill_strength, 0.0, 1.0))
+    px_r = max(0, int(edge_despill_px))
+    if ds > 0.0 and px_r > 0:
+        screen_kind, _ = _classify_chroma_screen(key_rgb)
+        if screen_kind != "generic":
+            trans = (alpha < float(opaque_at)).astype(np.uint8)
+            rad_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (px_r * 2 + 1, px_r * 2 + 1))
+            rim = (cv2.dilate(trans, rad_k) > 0) & (alpha > 0.01)
+            if bool(rim.any()):
+                r_c, g_c, b_c = out[:, :, 0], out[:, :, 1], out[:, :, 2]
+                if screen_kind == "blue":
+                    excess = np.maximum(0.0, b_c - np.maximum(r_c, g_c))
+                    out[rim, 2] = np.clip(b_c[rim] - ds * excess[rim], 0.0, 255.0)
+                elif screen_kind == "green":
+                    excess = np.maximum(0.0, g_c - np.maximum(r_c, b_c))
+                    out[rim, 1] = np.clip(g_c[rim] - ds * excess[rim], 0.0, 255.0)
+                elif screen_kind == "magenta":
+                    excess = np.maximum(0.0, np.minimum(r_c, b_c) - g_c)
+                    out[rim, 0] = np.clip(r_c[rim] - ds * excess[rim], 0.0, 255.0)
+                    out[rim, 2] = np.clip(b_c[rim] - ds * excess[rim], 0.0, 255.0)
+
+    # Re-bleed despilled opaque colors into transparent pixels
+    out_u8 = np.clip(np.round(out), 0, 255).astype(np.uint8)
+    clear = alpha <= 0.01
+    if bool(clear.any()):
+        nearest_clean = out_u8[oy[idx], ox[idx]]
+        out_u8[clear] = nearest_clean[clear]
+    return out_u8
+
+
+def punch_chroma_cavities(
+    rgb: np.ndarray,
+    alpha: np.ndarray,
+    key_rgb: tuple[int, int, int],
+    *,
+    tol_low: float = 42.0,
+    min_area: int = 64,
+    keep: np.ndarray | None = None,
+    rois: list[tuple[int, int, int, int]] | None = None,
+    max_area: int | None = None,
+) -> tuple[np.ndarray, int]:
+    """Punch enclosed chroma-key background holes (e.g. trapped blue/green pockets inside white ribbons)."""
+    src = rgb.astype(np.float32)
+    k = np.array(key_rgb, dtype=np.float32)
+    dist = np.linalg.norm(src - k[None, None, :], axis=2)
+    cand = (dist <= float(tol_low)) & (alpha > 0.5)
+    roi_mask = _normalize_cavity_rois(rois, alpha.shape[:2])
+    if roi_mask is not None:
+        cand &= roi_mask
+    if keep is not None:
+        cand &= ~keep
+    area_cap: int | None = None
+    if max_area is not None:
+        if isinstance(max_area, bool) or not isinstance(max_area, (int, np.integer)) or int(max_area) <= 0:
+            raise ValueError("punch_chroma_cavities: 'max_area' must be a positive integer")
+        area_cap = int(max_area)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(cand.astype(np.uint8), connectivity=4)
+    out = alpha.copy()
+    punched = 0
+    hole = np.zeros(alpha.shape, dtype=np.uint8)
+    for i in range(1, n):
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        if area < min_area:
+            continue
+        if area_cap is not None and area > area_cap:
+            continue
+        hole[labels == i] = 1
+        punched += 1
+    if punched:
+        grown = cv2.dilate(hole, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+        soft = cv2.GaussianBlur(grown.astype(np.float32), (3, 3), 0.7)
+        modified = np.where(hole > 0, 0.0, np.where(soft > 0, np.minimum(out, 1.0 - soft * 0.75), out))
+        out = np.where(roi_mask, modified, out) if roi_mask is not None else modified
+    return out.astype(np.float32), punched
+
+
 def decontaminate_white(rgb: np.ndarray, alpha: np.ndarray, opaque_at: float = 0.92) -> np.ndarray:
     """Remove white-background contamination from semi-transparent edge pixels.
 

@@ -590,3 +590,55 @@ test('neck with inheritPerspective stays locked (< 0.5px drift) to torso collar 
     assert.ok(unsyncedDrift > 3.0, `expected unsynced neck/collar drift > 3px at angle=${angle}, got ${unsyncedDrift}`);
   }
 });
+
+test('hat on head child bone with inheritPerspective bends on skull dome without floating detachment', () => {
+  const makeHatRig = (inheritHat, layerId = 'hat') => ({
+    bones: [
+      {
+        id: 'head',
+        parentId: null,
+        pivot: {x: 512, y: 500},
+        bindings: [
+          {param: 'ParamAngleX', property: 'perspectiveX', inputRange: [-30, 30], outputRange: [-0.62, 0.62]},
+          {param: 'ParamAngleY', property: 'perspectiveY', inputRange: [-30, 30], outputRange: [-0.52, 0.52]},
+        ],
+      },
+      {
+        id: 'hat',
+        parentId: 'head',
+        inheritPerspective: inheritHat,
+        pivot: {x: 512, y: 260},
+        bindings: [],
+      },
+    ],
+    layers: [
+      {id: 'face_base', boneId: 'head', depth: 0.30, bbox: {x: 340, y: 220, width: 344, height: 360}, pivot: {x: 512, y: 400}},
+      {id: layerId, boneId: 'hat', depth: 0.75, bbox: {x: 320, y: 120, width: 384, height: 180}, pivot: {x: 512, y: 260}},
+    ],
+  });
+
+  const evalBrimSeparation = (inheritHat, layerId = 'hat') => {
+    const rig = makeHatRig(inheritHat, layerId);
+    const defaults = {ParamAngleX: 0, ParamAngleY: 0};
+    const vals = {ParamAngleX: 28, ParamAngleY: 0};
+    const bones = evaluateBones(rig.bones, vals, defaults);
+    if (inheritHat) assert.equal(bones.get('hat').perspectiveSource, 'head');
+    const regs = boneRegions(rig.layers, rig.bones);
+    // Shared forehead brim contact point (v = 1.0 of hat bbox: y = 300, x = 512)
+    const pt = new Float32Array([512, 300]);
+    const outFace = new Float32Array(2);
+    const outHat = new Float32Array(2);
+    const chFace = evaluateChannels([], vals, defaults, regs.get('head').height);
+    const chHat = evaluateChannels([], vals, defaults, regs.get('hat').height);
+    deformLayer({layer: rig.layers[0], depth: 0.30, channels: chFace, bone: bones.get('head'), region: regs.get('head')}, pt, outFace);
+    deformLayer({layer: rig.layers[1], depth: 0.75, channels: chHat, bone: bones.get('hat'), region: regs.get('hat')}, pt, outHat);
+    return Math.hypot(outHat[0] - outFace[0], outHat[1] - outFace[1]);
+  };
+
+  const sepSyncedHat = evalBrimSeparation(true, 'hat');
+  const sepUngradedProp = evalBrimSeparation(true, 'prop_floating');
+  const sepRigidHat = evalBrimSeparation(false, 'hat');
+  // Headwear brim skull-dome grading hugs forehead tightly vs both rigid non-inherited hat and ungraded depth=0.75 prop
+  assert.ok(sepSyncedHat < sepUngradedProp * 0.5, `expected headwear brim grading to cut separation by >50%: hat=${sepSyncedHat.toFixed(2)} vs prop=${sepUngradedProp.toFixed(2)}`);
+  assert.ok(sepSyncedHat < sepRigidHat * 0.25, `expected inherited perspective hat to eliminate rigid-translate hover: synced=${sepSyncedHat.toFixed(2)} vs rigid=${sepRigidHat.toFixed(2)}`);
+});

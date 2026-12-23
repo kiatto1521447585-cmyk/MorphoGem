@@ -32,7 +32,7 @@ description: MorphoGem 2.5D/Live2D 角色拆层、骨骼网格绑定、多视角
 |---|---|
 | `doctor.py` | 环境自检（Python ≥ 3.10、Pillow、NumPy、OpenCV、psd-tools、SciPy 状态与能力矩阵 JSON） |
 | `align_check.py` | FFT 相位相关平移漂移（`< 1.0px`）与锚区 MAE（`< 3.0`）校验，可选输出对比图与 `align_report.json` |
-| `slice_layers.py` | 支持「纯白底 0px 泛洪抠图 + 原生 RGBA 直通（自动拦截假棋盘格）」双模式；内置外缘白/粉/最外 1px 物理深描线去白边（`dehalo_white_outer_edge`）与解耦式关节后羽化（`postFeather`，先完成外轮廓去白与净边，最后再叠肘/膝关节 Alpha 坡度防暗粉横带）；支持 `splitSide` 17→36 左右自动切分、`purifySclera` 眼白净化、`diffFrom`+`diffRoi` 锁外部 ECC 差分提取、去空腔（`cavityRois` 局部 ROI + `cavityMaxArea` 面积上限，保护纯白条纹袜/袖口/毛球）、`restoreFromOrig`（EDT 可见区像素锁回母图原画）、`underlap`（各向同性 EDT 遮挡内延）、`jointSeam`（`under` 底层实心内延 + `over` 上层单边渐变羽化，可选 `ballJoint` 球关节圆弧，消除关节 0.75 半透明暗带）与 `--update-rig`（`--only` 局部切片仅回填本次成功写入图层，绝不覆写未切层 bbox） |
+| `slice_layers.py` | 支持「纯白底 0px 泛洪抠图 / 纯色色度键控去背（`bgMode: "chroma"` 支持 `#0000FF` 蓝幕、`#00FF00` 绿幕、`#FF00FF` 品红与 `auto` 边缘检测 + `despill` 溢色抑制，专为白发/白帽/白衣规避白底冲突）/ 原生 RGBA 直通（自动拦截假棋盘格）」三模式；内置外缘白/粉/最外 1px 物理深描线去白边（`dehalo_white_outer_edge`）与解耦式关节后羽化（`postFeather`，先完成外轮廓去白与净边，最后再叠肘/膝关节 Alpha 坡度防暗粉横带）；支持 `splitSide` 17→36 左右自动切分、`purifySclera` 眼白净化、`diffFrom`+`diffRoi` 锁外部 ECC 差分提取、去空腔（`cavityRois` 局部 ROI + `cavityMaxArea` 面积上限，保护纯白条纹袜/袖口/毛球）、`restoreFromOrig`（EDT 可见区像素锁回母图原画）、`underlap`（各向同性 EDT 遮挡内延）、`jointSeam`（`under` 底层实心内延 + `over` 上层单边渐变羽化，可选 `ballJoint` 球关节圆弧，消除关节 0.75 半透明暗带）与 `--update-rig`（`--only` 局部切片仅回填本次成功写入图层，绝不覆写未切层 bbox） |
 | `build_morph.py` | 从多视角图（最多 9 视角，支持 AI 图与 MorphoGem 3D 视口渲染）构建 `multiview/head_morph.json`（TPS+DIS、`--tps-only` 纯 TPS 或纯 DIS 光流，支持 `--tps-smoothing` 调节 TPS 平滑度，提供 landmarks 时默认 `0.75`），输出网格雅可比 `minJacobianDet` / `maxLaplacianPx`、50/50 对角组合 `diagonals`，并在校验图 `export/_<prefix>_morph_verify.png` 底部追加左/右/上/下 50% 融合双耳 3× 放大验收条 |
 | `build_lighting.py` | 生成单位化 `normal_map.png`（轮廓外严格 `(128,128,255)`）、`specular_mask.png`、校准 `depth_base.png`（轮廓外严格为 0） |
 | `pack_cubism_psd.py` | 支持 `--preset standard`（Cubism 分组 PSD）与 `--preset psd2live`（扁平规范英文层名 + `--all-visible` + 隐藏层警告），自动读回校验 |
@@ -91,7 +91,7 @@ description: MorphoGem 2.5D/Live2D 角色拆层、骨骼网格绑定、多视角
 ### Step 1 · 形态识别与切层蓝图
 
 1. 用读图工具查看 `export-inputs` 导出的主立绘 `sourcePath`（及可选 `stylePath`），按 `references/morphology-archetypes.md` 确定 `morphology`（或继承节点参数 `live2dNodes[0].morphology`）。
-2. 向用户确认白话蓝图（部件分组、默认表情/口型、是否开启多视角转头 `enableMultiView` 与动态打光 `enableLighting`）。
+2. 向用户确认白话蓝图（部件分组、默认表情/口型、是否开启多视角转头 `enableMultiView` 与动态打光 `enableLighting`）。复杂服装、带帽或左右不对称角色，建议先生成正/侧/背三视图对照人设验收（确认袖数、帽饰与背面结构无矛盾），再进入像素锁定拆件。
 3. 汇报进度：`node "<MorphoGemRoot>/scripts/mgem-session.mjs" progress <origin> <requestId> "正在生成像素锁定母版与表情变体..."`
 
 ### Step 2 · 四选一生图接入、纯白/RGBA 双模式与画布锁门禁
@@ -220,7 +220,7 @@ description: MorphoGem 2.5D/Live2D 角色拆层、骨骼网格绑定、多视角
 1. **消除对角双鼻**：独立 `nose` 图层放进 `--overlay`（随头部光流平移），同时在 5 视角裸头底图（`front` / `left` / `right` / `up` / `down`）上把原画鼻子擦净并补肤，否则极限对角转头会出现重影双鼻。
 2. **头发严禁进 `--overlay`**：`hair_front` / `hair_back` / `ahoge` / `bangs` 等头发类图层严禁放进 `overlayLayers`（`build_morph.py` 与 `audit_rig.py` 均会告警）。采用光头多视角底图时，头发层同时留空于 `--baked` 与 `--overlay` 之外，由引擎原生 3D 球面发冠（`isFrontHair`）+ 弹簧物理独立驱动；仅当多视角底图本身已烘焙头发时才放进 `--baked`。若有锁骨垂发，禁止横切中段，应保留完整发束避免断层。
 3. **虹膜与睫毛分离提取**：虹膜用独立圆形/椭圆掩码提取（不沾眼白）；睫毛/眉毛/闭眼线用 `k2d_imaging.extract_dark_stroke_alpha(rgb, skin_ref, roi, dark_only=True)` 定向提取——`lum_diff <= min_lum_diff` 的纯白眼白像素被数学置 `0.0`，杜绝眼白内圈白边与眼角粘连。
-4. **手臂/袖子与脖子/领口透视同步**：挂在 `torso` 下的 `neck`（脖子/领口）及手臂/袖子/外套等非头部附着子骨骼必须设置 `"inheritPerspective": true`（且 `neck` 图层 `depth` 与 `torso` 一致设为 `0.0`，`ParamBreath` 的 `ty` 由 `torso` 统一驱动并对齐，不再给 `neck` 叠加偏移；否则 `ParamBodyAngleX = ±10` 时领口与脖子会错位穿帮或撕缝，`audit_rig.py --strict-stability` 会以 `childPerspectiveSync` 拦截）。袖子枢轴放在领口转折点，肘部/关节内羽化用 `slice_layers.py` 的 `postFeather` 在外轮廓去白与深描线净边之后单独施加，彻底杜绝关节暗粉横带。
+4. **手臂/袖子、脖子/领口与帽子/头饰透视同步**：挂在 `torso` 下的 `neck`（脖子/领口）及手臂/袖子/外套等非头部附着子骨骼，以及挂在 `head` 下的独立 `hat`/头饰/兽耳子骨骼，都必须设置 `"inheritPerspective": true`（且 `neck` 图层 `depth` 与 `torso` 一致设为 `0.0`，`ParamBreath` 的 `ty` 由 `torso` 统一驱动并对齐，不再给 `neck` 叠加偏移；否则 `ParamBodyAngleX = ±10` 时领口错位、或转头时脸做 3D Yaw 压缩而帽子只平移悬空，`audit_rig.py --strict-stability` 会以 `childPerspectiveSync` 拦截）。引擎对 `hat|cap|beret|hood|headwear|crown|tiara|headband` 类图层自动启用下沿贴合颅骨球面渐变（`v->1` 处 `0.52x` 深度防悬空）。袖子枢轴放在领口转折点，肘部/关节内羽化用 `slice_layers.py` 的 `postFeather` 在外轮廓去白与深描线净边之后单独施加，彻底杜绝关节暗粉横带；白发/白帽/白衣单件可在 `cut_plan.json` 切 `"bgMode": "chroma", "bgColor": "#0000FF"`（蓝/绿/品红幕 + 自动 `despill`）避开纯白撞色。
 5. **小角度旋转显式声明单位**：所有小角度 `rotation` 绑定（`|outputRange| <= 1.6`）一律写 `unit: "deg"`，绕开引擎 `magnitude <= 1.6 ? v : v * DEG` 的弧度/角度隐式阈值陷阱（例如 `outputRange: [0, 1.2]` 不写 `unit` 会被当成 1.2 弧度）。
 6. **原生 4K 未遮挡区直拼 + 头光流收敛**：未遮挡区优先直拼原生 RGBA（避免二次重采样糊边）；多视角锚点避开耳朵/下颌轮廓等高噪声区；`landmarks` + SciPy 可用时优先 `--tps-only` 跳过 DIS 残差撕裂；最终必须核验 `qa_stress_grid.png`（6 姿态互动压测板）与 `qa_report.json` 的 `meshInversions` 无异常。
 7. **遮挡底层隔离补画 + 可见区 EDT 锁回原画（防鬼影/防脏脸/防透缝）**：

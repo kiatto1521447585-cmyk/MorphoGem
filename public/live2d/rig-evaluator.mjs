@@ -218,8 +218,9 @@ export function evaluateBones(bones, values, defaults) {
     const world = parent && !visiting.has(parent.id)
       ? multiply(resolve(parent).world, local)
       : local;
-    // Optional parent perspective inheritance for child bones (e.g. arm/sleeve hanging under torso).
-    // Only fills channels that the bone itself did not drive; explicit bindings always win.
+    // Optional parent perspective inheritance for child bones (e.g. arm/sleeve/neck under torso,
+    // or hat/headwear/ear child bone under head). Only fills channels the bone itself did not drive.
+    let perspectiveSource = null;
     if (bone.inheritPerspective === true && (channels.yaw === null || channels.pitch === null)) {
       const seen = new Set([bone.id]);
       let cursor = parent;
@@ -227,14 +228,20 @@ export function evaluateBones(bones, values, defaults) {
         seen.add(cursor.id);
         const cached = out.get(cursor.id);
         const ancChannels = cached?.channels || evaluateChannels(cursor.bindings || [], values, defaults, 0);
-        if (channels.yaw === null && ancChannels.yaw !== null) channels.yaw = ancChannels.yaw;
-        if (channels.pitch === null && ancChannels.pitch !== null) channels.pitch = ancChannels.pitch;
+        if (channels.yaw === null && ancChannels.yaw !== null) {
+          channels.yaw = ancChannels.yaw;
+          perspectiveSource ??= cursor.id;
+        }
+        if (channels.pitch === null && ancChannels.pitch !== null) {
+          channels.pitch = ancChannels.pitch;
+          perspectiveSource ??= cursor.id;
+        }
         if (channels.yaw !== null && channels.pitch !== null) break;
         cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined;
       }
     }
     visiting.delete(bone.id);
-    const state = { world, channels };
+    const state = { world, channels, perspectiveSource };
     out.set(bone.id, state);
     return state;
   };
@@ -421,12 +428,14 @@ export function deformLayer(input, rest, out) {
   const radY = Math.max(1, reg.height * 0.52);
   const radZ = Math.max(1, radX * DEPTH_RADIUS_RATIO);
   const focal = Math.max(420, radX * 6.8);
-  const isHeadBone = /head/i.test(layer.boneId || '');
+  const isHeadBone = /head/i.test(layer.boneId || '') || /head/i.test(bone?.perspectiveSource || '');
   // Front layers curve on the forward skull dome (+zSurface); negative-depth layers (ears/hair_back)
   // keep their upper crown anchored near the skull while lower hanging hair transitions to the
   // rear hemisphere for natural counter-parallax without detaching a "double-crown bun" on top.
   const isDeepRear = depth < -0.15;
   const isFrontHair = isHeadBone && depth > 0.1 && /hair_front|bangs/i.test(layer.id || '');
+  const isHeadwear = isHeadBone && !isFrontHair && depth > 0.1 &&
+    /(?:^|_)(?:hat|cap|beret|hood|headwear|crown|tiara|headband|hairpin|hair_clip|ribbon_head|head_acc)(?:$|_)/i.test(layer.id || '');
   const baseHemisphere = depth < -0.08 ? clamp(1 + (depth + 0.08) * 2.2, -0.25, 1.0) : 1.0;
   const useNoseBridge = isHeadBone && depth >= -0.02 && depth <= 0.28;
 
@@ -525,6 +534,13 @@ export function deformLayer(input, rest, out) {
         const tFringe = clamp(v / 0.45, 0, 1);
         const fringeWeight = tFringe * tFringe * (3 - 2 * tFringe);
         effDepth = depth * (0.55 + 0.45 * fringeWeight);
+      } else if (isHeadwear) {
+        // Anti-floating headwear grading: lower brim/contact rim (v -> 1) hugs the skull dome at
+        // 0.52x depth so hats/berets/crowns bend with the forehead instead of hovering on yaw/pitch,
+        // while upper dome/decor (v -> 0) keeps gentle 0.72x silhouette volume.
+        const tBrim = clamp((v - 0.35) / 0.65, 0, 1);
+        const brimWeight = tBrim * tBrim * (3 - 2 * tBrim);
+        effDepth = depth * (0.72 - 0.20 * brimWeight);
       }
       const pz = radZ * (zSurface * effHemi + effDepth * DEPTH_ELEVATION_GAIN);
 
