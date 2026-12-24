@@ -1,19 +1,32 @@
-# 2.5D / Live2D 分层工业协议：生图路线、17→36 自动拆层、PSD2Live 与 CDP 动态验收
+# 2.5D / Live2D 分层工业协议：消耗分档次与 Gemini 网页版生图、现成 PSD 直导、17→36 自动拆层、PSD2Live 与 CDP 动态验收
 
-本协议融合 MorphoGem 确定性 Python 管线与开源 `whitebox-live2d` 生产实践，覆盖从 **4 选 1 Nano Banana 3 生图接入**、**纯白底/原生 RGBA 双模式防呆**、**17 张底件自动拆 36 层**、**眼白净化与锁外部 ECC 差分**，到 **PSD2Live 一键编译 `.moc3` 进 VTube Studio** 及 **无头 Edge/Chrome CDP 9 宫格验收** 的完整落地规范。
+本协议融合 MorphoGem 确定性 Python 管线与实战生产规范，覆盖从 **消耗分档次与首选 Gemini 网页版生图**、**已有画师 PSD 直接解包导入**、**纯白/色度键控/原生 RGBA 三模式防呆**、**17 张底件自动拆 36 层**、**眼白净化与锁外部 ECC 差分**，到 **PSD2Live 一键编译 `.moc3` 进 VTube Studio** 及 **无头 Edge/Chrome CDP 9 宫格 + 前后定量对比验收** 的完整落地规范。
 
 ---
 
-## 1. 四选一 Nano Banana 3 生图接入路线
+## 1. 消耗分档次策略与生图接入路线（首选 Gemini 网页版）
 
-不同创作者的算力与环境各异，MorphoGem 统一只消费 `<charDir>/generated/` 下的无损同分辨率 PNG，生图环节支持以下 4 条接入路线任选其一：
+MorphoGem 只消费 `<charDir>/generated/` 下的无损同分辨率 PNG（或由 `import_psd_layers.py` 直接解包的画师 `.psd`），把「高成本生图」与「确定性本机拆层/绑骨/渲染」彻底解耦。开始前先选定与目标匹配的消耗档次：
 
-| 路线 | 适用场景 | 核心做法 | 优点与注意 |
+### 1.1 四档消耗规划（按需选择，拒绝盲刷配额）
+
+| 档次 | 适合目标 | 生图张数 | 核心交付范围 | 省耗关键点 |
+|---|---|---|---|---|
+| **0 档 · 已有分层 PSD** | 画师/外包已交付分层 `.psd` | **0 张** | 直接运行 `import_psd_layers.py --psd <file> --character-dir <dir> --base-image`，秒出紧裁直通 RGBA 与可跑 `rig.json` | 零生图、零 AI 拆层误差；保留原画笔触、裁剪蒙版与混合模式 |
+| **1 档 · 轻度原型** | 试跑角色动效、快速导 `.moc3` 进 VTS 测试面捕 | **6–10 张** | 母版 + 裸头/后发/无头躯干/闭眼/张嘴等最少必备补件 | 打光直接用 `build_lighting.py --bake-surface`（0 生图成本），不上四向多视角 |
+| **2 档 · 标准精修（默认推荐）** | 直播/视频正式可用皮套（性价比最高） | **12–18 张** | 17→36 对称底件 + `eyelid_skin` 眼皮帘 + 干净眼白 + 独立高光 + 完整表情差分 | 优先 `--bake-surface` 自动烘焙体积法线与发丝流向；白发/白帽用蓝幕 `bgMode: "chroma"` 一次过 |
+| **3 档 · 旗舰四向光流** | 主推展示 / 2K~4K 电影感旗舰皮套 | **20–26 张** | 2 档全部内容 + 四向裸头（`left`/`right`/`up`/`down`）32 锚点 TPS 光流 + AI 法线/深度图 + `--bake-hair-flow` | 仅主推角色开四向光流；先做完正/侧/背三视图验收再进拆件减少返工 |
+
+### 1.2 生图通道对比（推荐优先级从高到低）
+
+| 优先级与通道 | 费用/额度消耗 | 核心做法 | 优点与注意 |
 |---|---|---|---|
-| **① Google AI Studio API** | 持有 Gemini / Nano Banana 3 API Key，需全自动批处理 | 脚本直调 API，固定参考母版 + 宽高比 + 种子/指令批量吐图进 `generated/` | 自动化程度最高、画布锁最稳；注意按配额控制并发 |
-| **② Google Flow + Pond（0 积分路线）** | 零成本个人创作者 / 批量多底件探索 | 通过 Google Flow / Pond 免费工作流加载母版图，按提示词逐件生成并保存无损 PNG | 0 成本高频试错；下载后务必检查是否被自动转成 JPEG 或改了分辨率 |
-| **③ 浏览器自动化（MCP / Playwright）** | 网页端生图服务无 API、需保留会话登录态 | 由 Agent 通过浏览器子代理或 Playwright 自动上传母版、填入提示词并下载原图 | 兼顾零 API 成本与半自动批处理；遇到验证码/人机校验时交由用户手动完成 |
-| **④ 手工提示词（通用兜底）** | 任意本地/云端绘图软件（PS / ComfyUI / Midjourney / NAI 等） | 复制 `pixel-locked-art.md` 模板手动出图，按约定文件名放入 `generated/` | 零外部依赖、美术可控性最高；放齐后直接接 `align_check.py` 与 `slice_layers.py` |
+| **① Gemini 网页版（`gemini.google.com`，强烈推荐首选）** | **0 API 费**（不烧编码 Agent / 付费生图 API 额度） | 在网页端上传 `base_neutral.png` 母图，按 `pixel-locked-art.md` 分轮生成局部补件/变体，原图下载进 `generated/` 后交给本机脚本切层 | 性价比与出图质量最优；支持多轮上下文锁定角色画风与五官；保存后确认仍为无损 PNG 且分辨率一致 |
+| **② 手工绘图 / 已有分层 PSD（0 档入口）** | **0 API 费** | 已有分层 `.psd` 直接走 `import_psd_layers.py`；或在 PS / CSP / 本地工具手修后放入 `generated/` | 100% 美术可控、零重绘跑偏 |
+| **③ Google Flow / 浏览器半自动** | **0 API 费** | 借助网页免费工作流或浏览器保留登录态批量出图，遇到人机校验由用户手动完成 | 适合多套表情批量探索；下载后务必核验无压缩变 JPEG |
+| **④ Google AI Studio API（付费按量）** | 按张计费 | 脚本直调 API 批处理吐图进 `generated/` | 仅在确需无人值守批处理时使用，避免试错期盲烧费用 |
+
+> **避坑提示**：不建议为了拆层在个人电脑强行部署 13+ GB 级的本地 See-through 推理模型（典型 640px 耗时 10–12 分钟、1280px 长达 ~52 分钟且显存占用极高）；用 **Gemini 网页版分件 + MorphoGem 确定性 Python 切层/净边/锁原画** 速度更快、分辨率直上 2K/4K 且零重型权重依赖。
 
 ---
 
@@ -97,27 +110,27 @@
 
 ## 4. PSD2Live 一键编译 `.moc3` 进 VTube Studio
 
-除标准 Cubism 分组 PSD（`pack_cubism_psd.py --preset standard`）外，MorphoGem 内置对开源自动绑骨编译器 **PSD2Live** 的原生支持：
+除标准 Cubism 分组 PSD（`pack_cubism_psd.py --preset standard`）外，MorphoGem 内置对外部开源自动绑骨编译器 **PSD2Live** 的原生支持：
 
 1. **规范层名扁平打包**：
    ```bash
-   python scripts/live2d/pack_cubism_psd.py --character-dir "<charDir>" --preset psd2live --all-visible
+   python scripts/live2d/pack_cubism_psd.py --character-dir "<charDir>" --preset psd2live
    ```
-   - 自动将 `hair_back -> HairBack`、`face_base -> Face`、`torso -> Body`、`arm_r* -> Arm_R`、`eye_r_white -> EyeWhite_R`、`eye_r_iris -> EyeBall_R`、`eye_r_lash -> EyeLash_R`、`eye_r_closed -> EyeClose_R`、`eye_r_smile -> EyeSmile_R`、`eyelid_skin_r -> EyelidSkin_R`、`brow_r -> Brow_R`、`mouth_closed -> Mouth`、`mouth_a -> MouthOpen`、`mouth_o -> MouthO`、`hair_front -> HairFront`、`hair_side_r -> HairSide_R`、`blush -> Cheek`、`ahoge -> Ahoge` 等映射为 PSD2Live 识别率最高的平铺顶层结构。
-   - 若存在默认隐藏的差分层且未传 `--all-visible`，JSON 自动输出 `hiddenLayerWarning` 提醒（PSD2Live 默认跳过隐藏层）。
+   - 自动按官方 `PSD_LAYER_SPEC` 规范将内部图层名映射为平铺顶层结构：`hair_back -> back hair`、`face_base -> face`、`torso -> topwear`、`skirt -> bottomwear`、`eye_r_white -> eyewhite_r`、`eye_r_iris -> irides_r`、`eye_r_highlight -> irides highlight_r`、`eye_r_lash -> eyelash_r`、`eye_r_lower_lash -> eyelash lower_r`、`eye_r_crease -> eyelash lid_r`、`eye_r_closed -> eye close_r`、`eyelid_skin_r -> eyelash eye-detail_r`、`brow_r -> eyebrow_r`、`mouth_closed -> mouth`、`mouth_open -> mouth open`、`tongue -> tongue`、`hair_front -> front hair`、`hair_side_r -> front hair side_r`、`blush -> facedetail`、`ahoge -> front hair 2`。
+   - 仅对原生差分标签（`mouth open`/`mouth close`/`tongue`/`tooth-t`/`tooth-b`/`eye close_r`/`eye close_l`）提升默认不透明度，避免把隐藏腮红/特效误变常驻可见；非必要不传 `--all-visible`。
 
-2. **自动探测与编译 `.moc3`**：
+2. **自动探测、安全编译 `.moc3` 与 `.vtube.json` 面捕硬限幅**：
    ```bash
    python scripts/live2d/export_psd2live.py --character-dir "<charDir>" --out-dir "<outDir>"
    ```
    - 自动按 `--psd2live-bin` → 环境变量 `PSD2LIVE_BIN` → MorphoGem 托管工具目录（`%LOCALAPPDATA%\MorphoGem\tools\psd2live\` / `~/.local/share/MorphoGem/tools/psd2live/`）→ 系统 `PATH` → Windows 常见目录查找本机编译器。
-   - 检测到时直接执行 `psd2live --input <psd> --output <outDir>/vts`，汇总 `.moc3` / `.cmo3` / `.model3.json` / `.physics3.json` 及 `*.psd2live.json` 报告。
-   - **方案 A（推荐 · 零 `.exe` 增重、零 GPL 污染）**：由于 `PSD2Live` 为 GPL-3.0 协议且 Windows 无头包约 `75.4 MB`，MorphoGem 不将其硬打包进 `.exe`，而是提供 `GET /api/node-graph/live2d/psd2live/status`、`GET .../progress`、`POST .../install` 一键按需下载接口——用户首次点击 `🎮 导出 VTS (.moc3 / PSD2Live)` 时弹出进度弹窗，自动从官方 GitHub Releases 拉取当前平台 `headless` 包并严格校验 `SHA256SUMS.txt`，原子解压到本地托管目录后即刻自动编译 `.moc3`；也可选择先仅导出规范 PSD。
+   - 首选 `export --target vtube-studio` 产出 `.moc3`、`.model3.json`、`.physics3.json` 与 `.vtube.json`（旧 CLI 不支持时自动回退 `--input/--output`；追加 `--include-cmo3` 可顺带产出 `.cmo3`），并自动对 `.vtube.json` 受支持通道强制加固 `ClampInput`/`ClampOutput`（头 X/Y/Z ±30/20/25、身体 ±10、视线 ±0.85、眼嘴 0~1）。
+   - **零 `.exe` 增重、零 GPL 入仓**：由于 `PSD2Live` 为 GPL-3.0 协议，MorphoGem 不随安装包分发其源码或二进制，而是通过 `/api/node-graph/live2d/psd2live/{status,progress,install,install-local}` 按需安装（Windows 选不含 FFmpeg 的 `portable` ZIP 约 115 MB，Linux 选对应架构完整 tar.gz 约 121 MB，macOS 选 `headless` tar.gz），在线下载与本地导入官方压缩包均严格核验官方 `SHA256SUMS.txt` 与内置插件完整性。
    - Web 工作室可通过 `POST /api/node-graph/live2d/export-vts`（头 `x-node-id`、`x-vts-mode: auto|psd-only`）一键触发并下载 ZIP。
 
 ---
 
-## 5. 无头 Edge/Chrome CDP 9 宫格动态验收必过关
+## 5. 无头 Edge/Chrome CDP 动态验收与前后定量对比
 
 在把 2.5D 皮套交付用户或写回 `.mgem` 完成任务前，**必须**执行动态视口验收（零 npm 依赖，自动调用本机 Edge/Chrome SwiftShader WebGL2）：
 
@@ -125,21 +138,29 @@
 node scripts/live2d/qa_render_studio.mjs \
   --project "<path/to/project.mgem>" \
   --out "<charDir>/export/qa"
+
+# 改动 rig/贴图后复跑，与基线 qa_report.json 做前后定量对比：
+node scripts/live2d/qa_render_studio.mjs \
+  --project "<path/to/project.mgem>" \
+  --out "<charDir>/export/qa_after" \
+  --compare-report "<charDir>/export/qa/qa_report.json" \
+  --fail-on-regression
 ```
 （无 `.mgem` 时可传 `--demo` 验证内置演示角色，或用 `--url http://127.0.0.1:8769` 连接运行中的工作室。）
 
-脚本将自动产出并要求人工/Agent 读图复核以下 5 份交付物：
+脚本将自动产出并要求人工/Agent 读图复核以下交付物：
 1. **`qa_turn_9grid.png`**：3×3 极限转头九宫格（`ParamAngleX: -26 / 0 / +26` × `ParamAngleY: +18 / 0 / -18`，`ParamAngleZ: ±6`）——检查极限角度是否撕裂、露底、五官错位、发丝穿模。
 2. **`qa_expressions_grid.png`**：全快捷表情网格（最多 8 项）——检查闭眼/笑眼/张嘴是否存在残影、眼白脏边或参数互斥失灵。
-3. **`qa_exploded_cel.png`**：`viewMode: 'exploded'` 3D 亚克力胶片拆层图——检查 `zIndex` 前后层次与 `depth` 视差梯度是否合理。
-4. **`qa_live_mesh.png`**：`viewMode: 'mesh'` 轮廓裁剪实时网格图——检查网格密度分配、关节 pivot 位置与透明空腔是否干净。
-5. **`qa_report.json`**：确认 `ok === true`，`runtimeExceptions` 与 `consoleErrors` 均为 `[]`（存在任何异常脚本返回退出码 `2`，视为验收不通过，严禁放行）。
+3. **`qa_stress_grid.png`**：6 姿态互动压测板（对角中转头近景、极限眼动、转身抬臂双袖入镜）。
+4. **`qa_exploded_cel.png`** 与 **`qa_live_mesh.png`**：3D 亚克力胶片拆层图与轮廓裁剪实时网格图。
+5. **`qa_solo_inspection.png`**：`#9EABAD` 亮灰与 `#1E2228` 深暗双底 2×/3× 核心层独显拼图（含下巴特写），一眼定位杂点/白边/黑边毛刺。
+6. **`qa_report.json`**：确认 `ok === true`，`runtimeExceptions` 与 `consoleErrors` 均为 `[]`，并附带逐姿态可见层变形几何快照 `poseMetrics`；启用 `--compare-report` 时输出 `comparison`（网格翻转增减 `inversionDelta`、回归用例修复/打坏清单、以及偏移最大的 `topLayerShifts`），`--fail-on-regression` 在发现退步时直接以退出码 `2` 拦截。
 
 ---
 
-## 6. 多视角光流转头（`head_morph.json`）防脱帽与防闭眼穿帮铁律
+## 6. 多视角光流转头（`head_morph.json`）防变形与防闭眼穿帮铁律
 
 当使用纯白底裸头（`bakedLayers: ["face_base"]`）配合 `build_morph.py --landmarks`（SciPy TPS + DIS 光流）构建 4 向转头时，必须严格遵守以下 3 条硬规则：
-1. **前发与呆毛必须一并纳入 `overlayLayers`**：不能只把五官放进 `overlayLayers` 而让 `hair_front` / `ahoge` 单独走球面 `perspectiveX`——否则两套位移幅度不一致会导致极端转头时前发“假发滑脱”、露出头侧光头并盖住眼睛。
-2. **光流算完后对 5 张 `multiview/head_*.png` 底图眼眶做平滑净肤**：生成 4 向裸头时保留空眼白与睫毛作为 16 点 TPS+DIS 精准对齐锚点；`head_morph.json` 产出后保持光流矢量不变，仅对 5 张最终纹理的眼眶内区做 Telea 净肤，确保大角度转头同时闭眼/眨眼时下方为纯净皮肤、绝不透出底图暗睫毛。
+1. **头发严禁纳入 `overlayLayers`**：`hair_front` / `hair_back` / `ahoge` / `bangs` 等头发层绝不能放进 `head_morph.overlayLayers`（裸头光流在额顶外推畸变会导致发冠外鼓、掐腰和锯齿拉伸，`build_morph.py` 与 `audit_rig.py` 均会告警）。光头多视角流程中头发层同时留空于 `--baked` 与 `--overlay` 之外，回归引擎原生 3D 球面发冠变形 + 弹簧物理；`--overlay` 仅保留贴合脸皮的 `nose` / `eye_*` / `brow_*` / `mouth_*` / `blush`。
+2. **光流算完后对 5 张 `multiview/head_*.png` 底图眼眶做平滑净肤**：生成 4 向裸头时保留空眼白与睫毛作为 TPS 精准对齐锚点；`head_morph.json` 产出后保持光流矢量不变，仅对 5 张最终纹理的眼眶内区做 Telea 净肤，确保大角度转头同时闭眼/眨眼时下方为纯净皮肤、绝不透出底图暗睫毛。
 3. **禁止用无羽化硬多边形强行挖切前发/后发边缘**：局部微修必须在原始透明件边界上自然保留完整发丝弧线，切勿在头侧或鬓角硬切直线，以免在极端转头时暴露像素锯齿或水平缺口。

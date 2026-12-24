@@ -3844,6 +3844,12 @@ export function initViewport2D(hooks = {}) {
       if (!renderer) return { totalTriangles: 0, invertedCount: 0, perLayer: [] };
       return renderer.getVisibleTriangleInversions();
     },
+    getLayerMetrics() {
+      if (!renderer || typeof renderer.getDeformedLayerMetrics !== 'function') {
+        return { layerCount: 0, layers: [] };
+      }
+      return renderer.getDeformedLayerMetrics();
+    },
     setLayerPreviewOverrides(opts = {}) {
       if (!renderer) return { soloLayerId: null, opacityMultipliers: {} };
       if (opts && typeof opts === 'object') {

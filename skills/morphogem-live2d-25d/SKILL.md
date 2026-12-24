@@ -16,7 +16,7 @@ description: MorphoGem 2.5D/Live2D 角色拆层、骨骼网格绑定、多视角
 | 阶段 | 文件 | 内容 |
 |---|---|---|
 | Stage 1 & 2 | `references/pixel-locked-art.md` | 像素锁定多轮出图提示词、底层补全、多视角/法线/深度与 `align_check.py` 门禁 |
-| Stage 1 ~ 5 | `references/layer-protocol.md` | 4 选 1 Nano Banana 3 生图路线、纯白/RGBA 双模式与假棋盘格拦截、17→36 自动切分、`eyelid_skin`、`purify_sclera`、ECC 差分、PSD2Live 与 CDP 验收 |
+| Stage 1 ~ 5 | `references/layer-protocol.md` | 消耗分档次（0/1/2/3 档）与首选 Gemini 网页版生图指南、现成 PSD 直导、纯白/色度/RGBA 三模式、17→36 自动切分、`eyelid_skin`、`purify_sclera`、ECC 差分、PSD2Live 与 CDP 对比验收 |
 | Stage 3 | `references/morphology-archetypes.md` | 6 种角色形态的分层、骨骼树、网格密度 `meshGrid`、视差与物理阻尼配方 |
 | Stage 3 & 4 | `references/rig-contract.md` | `rig.json`、`head_morph.json`、`manifest.json` 与 `register-live2d.json` 完整契约 |
 | QA 排障 | `references/live2d-16-terms.md` | 16 条 Live2D 拆层/绑骨/物理排障术语速查表（现象 → 术语 → 参数修法） |
@@ -31,6 +31,7 @@ description: MorphoGem 2.5D/Live2D 角色拆层、骨骼网格绑定、多视角
 | 脚本 | 职责 |
 |---|---|
 | `doctor.py` | 环境自检（Python ≥ 3.10、Pillow、NumPy、OpenCV、psd-tools、SciPy 状态与能力矩阵 JSON） |
+| `import_psd_layers.py` | 已有画师分层 `.psd` 直导入口（`pack_cubism_psd.py` 逆向）：按底到顶绘制顺序紧裁（`pad=4` + 透明区 RGB 扩边）导出 `layers/*.png`，保留原生 `clipTo` 裁剪蒙版、透明度与 `normal`/`multiply`/`screen` 混合模式，自动按中英文/Cubism/PSD2Live 层名分类并生成带防呆默认值的 `rig.json`（可选 `--base-image` 导出静息母图、默认跳过隐藏参考/草稿层、`--skip-hidden` 严格跳过所有隐藏层） |
 | `align_check.py` | FFT 相位相关平移漂移（`< 1.0px`）与锚区 MAE（`< 3.0`）校验，可选输出对比图与 `align_report.json` |
 | `slice_layers.py` | 支持「纯白底 0px 泛洪抠图 / 纯色色度键控去背（`bgMode: "chroma"` 支持 `#0000FF` 蓝幕、`#00FF00` 绿幕、`#FF00FF` 品红与 `auto` 边缘检测 + `despill` 溢色抑制，专为白发/白帽/白衣规避白底冲突）/ 原生 RGBA 直通（自动拦截假棋盘格）」三模式；内置外缘白/粉/最外 1px 物理深描线去白边（`dehalo_white_outer_edge`）与解耦式关节后羽化（`postFeather`，先完成外轮廓去白与净边，最后再叠肘/膝关节 Alpha 坡度防暗粉横带）；支持 `splitSide` 17→36 左右自动切分、`purifySclera` 眼白净化、`diffFrom`+`diffRoi` 锁外部 ECC 差分提取、去空腔（`cavityRois` 局部 ROI + `cavityMaxArea` 面积上限，保护纯白条纹袜/袖口/毛球）、`restoreFromOrig`（EDT 可见区像素锁回母图原画）、`underlap`（各向同性 EDT 遮挡内延）、`jointSeam`（`under` 底层实心内延 + `over` 上层单边渐变羽化，可选 `ballJoint` 球关节圆弧，消除关节 0.75 半透明暗带）与 `--update-rig`（`--only` 局部切片仅回填本次成功写入图层，绝不覆写未切层 bbox） |
 | `build_morph.py` | 从多视角图（最多 9 视角，支持 AI 图与 MorphoGem 3D 视口渲染）构建 `multiview/head_morph.json`（TPS+DIS、`--tps-only` 纯 TPS 或纯 DIS 光流，支持 `--tps-smoothing` 调节 TPS 平滑度，提供 landmarks 时默认 `0.75`），输出网格雅可比 `minJacobianDet` / `maxLaplacianPx`、50/50 对角组合 `diagonals`，并在校验图 `export/_<prefix>_morph_verify.png` 底部追加左/右/上/下 50% 融合双耳 3× 放大验收条 |
@@ -38,7 +39,7 @@ description: MorphoGem 2.5D/Live2D 角色拆层、骨骼网格绑定、多视角
 | `pack_cubism_psd.py` | 支持 `--preset standard`（Cubism 分组 PSD）与 `--preset psd2live`（扁平规范英文层名 + `--all-visible` + 隐藏层警告），自动读回校验 |
 | `export_psd2live.py` | 一键打包 PSD2Live 规范 PSD，通过受信任的外部 CLI 编译 `.moc3` 与 `.model3.json`，缺少编译器或编译失败时输出 PSD 和操作说明 |
 | `audit_rig.py` | 11 项 0..100 自动打分审计器，生成/更新 `manifest.json`（同时写入 `cubismAudit`、`audit`、`stabilityDiagnostics` 6 大防呆体检与 `fidelityDiagnostics` 前景印痕相关性/无遮挡区笔触保真诊断），支持 `--strict --strict-stability --strict-fidelity --json` |
-| `qa_render_studio.mjs` | 零 npm 依赖无头 Edge/Chrome CDP 动态验收：输出 3×3 极限转头九宫格、全快捷表情网格、6 姿态互动压测板 `qa_stress_grid.png`、3D 亚克力拆层图、轮廓裁剪网格图与 `qa_report.json` |
+| `qa_render_studio.mjs` | 零 npm 依赖无头 Edge/Chrome CDP 动态验收：输出 3×3 极限转头九宫格、全快捷表情网格、6 姿态互动压测板 `qa_stress_grid.png`、3D 亚克力拆层图、轮廓裁剪网格图、双底独显拼图 `qa_solo_inspection.png` 与 `qa_report.json`（含逐姿态可见层形变几何快照 `poseMetrics`）；支持 `--compare-report <before.json>` 与 `--fail-on-regression` 做改动前后网格翻转/回归用例/层偏移定量 Diff |
 
 ---
 
@@ -94,13 +95,30 @@ description: MorphoGem 2.5D/Live2D 角色拆层、骨骼网格绑定、多视角
 2. 向用户确认白话蓝图（部件分组、默认表情/口型、是否开启多视角转头 `enableMultiView` 与动态打光 `enableLighting`）。复杂服装、带帽或左右不对称角色，建议先生成正/侧/背三视图对照人设验收（确认袖数、帽饰与背面结构无矛盾），再进入像素锁定拆件。
 3. 汇报进度：`node "<MorphoGemRoot>/scripts/mgem-session.mjs" progress <origin> <requestId> "正在生成像素锁定母版与表情变体..."`
 
-### Step 2 · 四选一生图接入、纯白/RGBA 双模式与画布锁门禁
+### Step 2 · 消耗分档次规划、首选 Gemini 网页版生图与画布锁门禁
 
-先阅读 `references/pixel-locked-art.md` 与 `references/layer-protocol.md`：
-1. **选择生图接入路线（4 选 1）**：Google AI Studio API / Google Flow + Pond（0 积分路线）/ 浏览器自动化（MCP/Playwright）/ 手工提示词导出无损 PNG 进 `generated/`。
-2. **双模式与画布锁**：支持「纯白 `#FFFFFF` 四件套（母版 + 底层 + 变体 + 对称底件）」与「原生 RGBA 真透明直通」无缝混用；严禁接受 AI 画出的**伪灰白棋盘格**（`slice_layers.py` 自动运行 `detect_fake_checkerboard` 并在 `warnings` 报警）。全部底件必须与 `canvasWidth × canvasHeight` 1:1 像素锁死、四边留白 `>= 6%`。
-3. **17 底件→36 层高效率备料**：双臂/双耳/双侧发/双马尾/双眼/双眉等对称部位只需出 1 张对称底件，同时准备 `eyelid_skin` 眼皮遮挡帘与干净眼白底件。
-4. 编写 `generated/regions.json` 并运行漂移门禁：
+先阅读 `references/pixel-locked-art.md` 与 `references/layer-protocol.md`，**动手前先按需求选好消耗档次**，严禁盲目全套刷付费 API 或本地重跑慢速大模型：
+
+| 档次 | 适用场景 | 生图量 | 核心管线组合 |
+|---|---|---|---|
+| **0 档 · 已有分层 PSD（0 消耗）** | 手头已有画师分层 `.psd` | **0 张** | 直接运行 `import_psd_layers.py --psd <file> --character-dir <dir> --base-image` 跳过 AI 拆层，接 `build_lighting.py --bake-surface` 与审计/导出 |
+| **1 档 · 轻度原型（低消耗）** | 快速验证动效、VTS 导入或单人轻量皮套 | **6–10 张** | 正面母图 + 裸头/后发/无头躯干/闭眼/张嘴核心补件；打光全走 `build_lighting.py --bake-surface`（0 生图成本） |
+| **2 档 · 标准精修（推荐默认）** | 直播/日常成品皮套（画质与成本最均衡） | **12–18 张** | 17→36 对称拆件 + `eyelid_skin` + 干净眼白 + 独立高光 + 表情差分；打光优先 `--bake-surface`（或仅在主推角色上额外出法线/深度） |
+| **3 档 · 旗舰四向光流（高精定制）** | 重点展示/主推 2K~4K 旗舰皮套 | **20–26 张** | 2 档基础上追加四向裸头（`left`/`right`/`up`/`down`）走 32 锚点 TPS 光流转头 + AI 法线/深度图 + `--bake-hair-flow` |
+
+1. **首选生图通道：Gemini 网页版（`gemini.google.com`，强烈推荐）**：
+   - **零 API 费、不消耗编码代理额度**：直接在浏览器打开 Gemini 网页版上传 `base_neutral.png` 母图，按 `references/pixel-locked-art.md` 分轮生成底层补绘与表情变体，原图无损保存进 `generated/` 后立即交回本机 Python 管线切层校验。
+   - **白发/白帽/白衣单件技巧**：在 Gemini 网页版要求使用纯蓝幕 `#0000FF`（或绿幕 `#00FF00`）纯平背景出单件，切层时在 `cut_plan.json` 写 `"bgMode": "chroma", "bgColor": "#0000FF"` 自动去背 + 溢色抑制，无需额外返工重画。
+   - **其他可选备选通道**：仅当需要批量脚本化无人值守时再选 Google AI Studio API；已有本地绘图软件/ComfyUI 也可手工放入 `generated/`。**不建议**为拆层去下载动辄 13+ GB、1280px 需 50 分钟的本地 See-through 推理权重。
+2. **已有分层 PSD 快捷入口（0 档跳过拆层）**：
+   ```bash
+   python "<MorphoGemRoot>/scripts/live2d/import_psd_layers.py" \
+     --psd "<artist_layered.psd>" --character-dir "<charDir>" --base-image
+   ```
+   完成后直接进入 Step 3 第 3~5 步（程序化打光烘焙、打包与 100 分审计）。
+3. **三模式与画布锁**：支持「纯白 `#FFFFFF` 底件」「纯色色度键控（`bgMode: "chroma"` 蓝/绿/品红幕）」与「原生 RGBA 真透明直通」无缝混用；严禁接受 AI 画出的**伪灰白棋盘格**（`slice_layers.py` 自动运行 `detect_fake_checkerboard` 并在 `warnings` 报警）。全部底件必须与 `canvasWidth × canvasHeight` 1:1 像素锁死、四边留白 `>= 6%`。
+4. **17 底件→36 层高效率备料**：双臂/双耳/双侧发/双马尾/双眼/双眉等对称部位只需出 1 张对称底件，同时准备 `eyelid_skin` 眼皮遮挡帘与干净眼白底件。
+5. 编写 `generated/regions.json` 并运行漂移门禁：
    ```bash
    python "<MorphoGemRoot>/scripts/live2d/align_check.py" \
      --base "<charDir>/generated/base_neutral.png" \
@@ -184,8 +202,12 @@ description: MorphoGem 2.5D/Live2D 角色拆层、骨骼网格绑定、多视角
    ```bash
    node "<MorphoGemRoot>/scripts/live2d/qa_render_studio.mjs" \
      --project "<path>" --out "<charDir>/export/qa"
+   # 若为迭代修图/调参，传入上一轮 qa_report.json 做前后定量 Diff（防修 A 坏 B）：
+   node "<MorphoGemRoot>/scripts/live2d/qa_render_studio.mjs" \
+     --project "<path>" --out "<charDir>/export/qa_after" \
+     --compare-report "<charDir>/export/qa/qa_report.json" --fail-on-regression
    ```
-   核验返回退出码 `0`、`qa_report.json` 中 `runtimeExceptions` 与 `consoleErrors` 均为 `[]`，并读图复核 `qa_turn_9grid.png`（3×3 极限转头）、`qa_expressions_grid.png`（全快捷表情）、`qa_stress_grid.png`（6 姿态互动压测板：对角转头近景 / 极限眼动 / 转身抬臂双袖入镜）、`qa_exploded_cel.png`（3D 亚克力拆层）、`qa_live_mesh.png`（轮廓裁剪网格）与 `qa_solo_inspection.png`（`#9EABAD` 亮灰 / `#1E2228` 深暗双底 2×/3× 核心层独显拼图，一眼定位杂点/黑边/白边毛刺）无穿帮/撕裂/重影。
+   核验返回退出码 `0`、`qa_report.json` 中 `runtimeExceptions` 与 `consoleErrors` 均为 `[]`（开启 `--compare-report` 时确认 `comparison.hasRegression === false` 且 `topLayerShifts` 无意外飘移），并读图复核 `qa_turn_9grid.png`（3×3 极限转头）、`qa_expressions_grid.png`（全快捷表情）、`qa_stress_grid.png`（6 姿态互动压测板：对角转头近景 / 极限眼动 / 转身抬臂双袖入镜）、`qa_exploded_cel.png`（3D 亚克力拆层）、`qa_live_mesh.png`（轮廓裁剪网格）与 `qa_solo_inspection.png`（`#9EABAD` 亮灰 / `#1E2228` 深暗双底 2×/3× 核心层独显拼图，一眼定位杂点/黑边/白边毛刺）无穿帮/撕裂/重影。
 4. **零历史盲审协议（Zero-History Blind Visual Review · 交付前必检）**：
    - 在向用户交付新皮套或重大打光/转头改动前，必须新开一个**零历史、零上下文的全新只读子代理**（不传入对话历史、diff、修改记录、数值分数或“重点看哪里”的暗示，彻底消除自我夸奖与确认偏差）。
    - 仅提供 **2 张无文字标注的干净对比图**（去除 UI 边框、文字标题与前后标签）：

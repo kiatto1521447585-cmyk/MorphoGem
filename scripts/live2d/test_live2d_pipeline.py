@@ -2850,6 +2850,7 @@ def main() -> int:
         "aTierBakeJawBackHair": test_a_tier_bake_jaw_backhair_tools(),
         "v3JointCavityOnlyStability": test_v3_joint_cavity_only_stability(),
         "v3Followup6Items": test_v3_followup_6items(),
+        "psdDirectImportAndGuards": test_psd_direct_import_and_guards(),
     }
     print("\nALL TESTS PASSED:")
     print(json.dumps(results, indent=2, ensure_ascii=False))
@@ -3688,6 +3689,201 @@ def test_v3_followup_6items() -> dict:
         "postFeatherLumaDelta": "<3",
         "darkOutlineDehaloCleared": True,
     }
+
+
+def test_psd_direct_import_and_guards() -> dict:
+    """[13/13] Direct artist layered-PSD import -> straight RGBA + starter rig -> 100/100 strict audit + security guards."""
+    print("[13/13] Testing import_psd_layers.py direct PSD unpacking, clip/blend/rig fidelity & security guards ...")
+    from psd_tools import PSDImage
+    from psd_tools.api.layers import Group, PixelLayer
+    from psd_tools.constants import BlendMode, Compression, Tag
+    import import_psd_layers  # noqa: E402
+
+    cw, ch = 512, 640
+
+    def _solid_im(w: int, h: int, rgba: tuple[int, int, int, int]) -> Image.Image:
+        arr = np.zeros((h, w, 4), dtype=np.uint8)
+        arr[:, :] = rgba
+        return Image.fromarray(arr, "RGBA")
+
+    def _add_pl(parent, name: str, left: int, top: int, im: Image.Image, *,
+                visible: bool = True, opacity: int = 255, blend=BlendMode.NORMAL, clipping: bool = False):
+        ascii_name = name if name.isascii() else "layer"
+        pl = PixelLayer.frompil(im, parent, name=ascii_name, top=top, left=left, compression=Compression.RLE)
+        if not name.isascii():
+            # Match real Photoshop / CSP Unicode layer name block (`luni`)
+            pl._record.tagged_blocks.set_data(Tag.UNICODE_LAYER_NAME, name)
+        pl.visible = visible
+        pl.opacity = opacity
+        pl.blend_mode = blend
+        if clipping:
+            pl.clipping = True
+        return pl
+
+    with tempfile.TemporaryDirectory(prefix="mgem_psd_import_") as td:
+        tdir = Path(td)
+        psd_path = tdir / "artist_sample.psd"
+        psd = PSDImage.new(mode="RGBA", size=(cw, ch), color=(0, 0, 0, 0), depth=8)
+
+        # Hidden reference layer (must be auto-skipped by default) & empty layer
+        _add_pl(psd, "reference_guide", 0, 0, _solid_im(32, 32, (200, 200, 200, 255)), visible=False)
+        _add_pl(psd, "empty_layer", 10, 10, _solid_im(16, 16, (0, 0, 0, 0)), visible=True)
+
+        # Bottom-to-top grouped artist hierarchy mixing Chinese + English names
+        g_hair_b = Group.new(psd, name="Hair_Back", open_folder=True)
+        _add_pl(g_hair_b, "后发", 116, 56, _solid_im(280, 340, (68, 60, 96, 255)))
+
+        g_body = Group.new(psd, name="Body", open_folder=True)
+        _add_pl(g_body, "arm_r_upper", 110, 310, _solid_im(72, 160, (190, 160, 210, 255)))
+        _add_pl(g_body, "torso", 160, 300, _solid_im(192, 240, (210, 185, 225, 255)))
+        _add_pl(g_body, "脖子", 224, 248, _solid_im(64, 72, (240, 208, 190, 255)))
+        _add_pl(g_body, "arm_l_upper", 330, 310, _solid_im(72, 160, (190, 160, 210, 255)))
+
+        g_face = Group.new(psd, name="Face", open_folder=True)
+        _add_pl(g_face, "脸", 164, 96, _solid_im(184, 176, (246, 218, 200, 255)))
+        _add_pl(g_face, "blush", 184, 196, _solid_im(144, 24, (236, 140, 146, 255)), opacity=180, blend=BlendMode.MULTIPLY)
+
+        # Eyes_L with native PSD clipping mask (iris clipped to sclera) + hidden closed eye
+        g_eye_l = Group.new(psd, name="Eyes_L", open_folder=True)
+        _add_pl(g_eye_l, "eye_l_white", 272, 164, _solid_im(44, 28, (250, 250, 252, 255)))
+        _add_pl(g_eye_l, "eye_l_iris", 282, 166, _solid_im(24, 24, (196, 152, 54, 255)), clipping=True)
+        _add_pl(g_eye_l, "eye_l_highlight", 290, 170, _solid_im(8, 8, (255, 255, 255, 255)))
+        _add_pl(g_eye_l, "eye_l_lash", 270, 158, _solid_im(48, 10, (56, 40, 44, 255)))
+        _add_pl(g_eye_l, "eye_l_closed", 270, 176, _solid_im(48, 8, (56, 40, 44, 255)), visible=False)
+
+        g_eye_r = Group.new(psd, name="Eyes_R", open_folder=True)
+        _add_pl(g_eye_r, "eye_r_white", 196, 164, _solid_im(44, 28, (250, 250, 252, 255)))
+        _add_pl(g_eye_r, "eye_r_iris", 206, 166, _solid_im(24, 24, (196, 152, 54, 255)), clipping=True)
+        _add_pl(g_eye_r, "eye_r_highlight", 214, 170, _solid_im(8, 8, (255, 255, 255, 255)))
+        _add_pl(g_eye_r, "eye_r_lash", 194, 158, _solid_im(48, 10, (56, 40, 44, 255)))
+        _add_pl(g_eye_r, "eye_r_closed", 194, 176, _solid_im(48, 8, (56, 40, 44, 255)), visible=False)
+
+        g_mouth = Group.new(psd, name="Mouth", open_folder=True)
+        _add_pl(g_mouth, "brow_r", 192, 142, _solid_im(50, 8, (74, 56, 62, 255)))
+        _add_pl(g_mouth, "brow_l", 270, 142, _solid_im(50, 8, (74, 56, 62, 255)))
+        _add_pl(g_mouth, "mouth_closed", 236, 224, _solid_im(40, 8, (150, 84, 88, 255)))
+        _add_pl(g_mouth, "mouth_open", 234, 220, _solid_im(44, 22, (168, 72, 84, 255)), visible=False)
+
+        g_hair_f = Group.new(psd, name="Hair_Front", open_folder=True)
+        _add_pl(g_hair_f, "前发", 156, 76, _solid_im(200, 96, (92, 82, 126, 255)))
+
+        psd.save(str(psd_path))
+
+        # 1. Default import (--base-image)
+        char_dir = tdir / "imported-char"
+        rc_imp, out_imp, err_imp = run_cli(
+            LIVE2D_DIR / "import_psd_layers.py",
+            ["--psd", str(psd_path), "--character-dir", str(char_dir), "--character-id", "imported-char", "--base-image"],
+        )
+        assert rc_imp == 0 and "Traceback" not in err_imp, err_imp
+        rep = json.loads(out_imp)
+        assert rep["ok"] is True
+        assert "reference_guide" in rep["skippedReference"], rep["skippedReference"]
+        assert "empty_layer" in rep["skippedEmpty"], rep["skippedEmpty"]
+        assert rep["baseImage"] == "generated/base_neutral.png"
+        assert (char_dir / "generated/base_neutral.png").is_file()
+
+        rig = json.loads((char_dir / "rig.json").read_text(encoding="utf-8"))
+        by_id = {l["id"]: l for l in rig["layers"]}
+        for expected_id in (
+            "hair_back", "torso", "neck", "face_base", "blush",
+            "eye_l_white", "eye_l_iris", "eye_l_highlight", "eye_l_lash", "eye_l_closed",
+            "eye_r_white", "eye_r_iris", "eye_r_highlight", "eye_r_lash", "eye_r_closed",
+            "brow_l", "brow_r", "mouth_closed", "mouth_open", "hair_front",
+            "arm_l_upper", "arm_r_upper",
+        ):
+            assert expected_id in by_id, f"missing imported layer {expected_id}: {sorted(by_id)}"
+        assert by_id["eye_l_iris"].get("clipTo") == "eye_l_white"
+        assert by_id["eye_r_iris"].get("clipTo") == "eye_r_white"
+        assert by_id["blush"].get("blendMode") == "multiply"
+        assert 0.65 < float(by_id["blush"].get("defaultOpacity", 1.0)) < 0.75
+        assert by_id["eye_l_closed"]["defaultVisible"] is True
+        assert by_id["mouth_open"]["defaultVisible"] is True
+        # Verify transparent bleed padded border has foreground RGB instead of black (0,0,0)
+        with Image.open(char_dir / "layers/face_base.png") as im_f:
+            arr_f = np.asarray(im_f.convert("RGBA"), dtype=np.uint8)
+        assert int(arr_f[0, 0, 3]) == 0 and int(arr_f[0, 0, 0]) > 200, f"expected transparent RGB bleed on pad pixel, got {arr_f[0, 0]}"
+
+        # 2. Pack Cubism PSD + run audit_rig --strict --strict-stability -> MUST score 100/100 with 0 stability warnings!
+        rc_pk, out_pk, err_pk = run_cli(
+            LIVE2D_DIR / "pack_cubism_psd.py",
+            ["--character-dir", str(char_dir), "--no-composite"],
+        )
+        assert rc_pk == 0 and "Traceback" not in err_pk, err_pk
+        assert json.loads(out_pk)["ok"] is True
+
+        rc_au, out_au, err_au = run_cli(
+            LIVE2D_DIR / "audit_rig.py",
+            ["--character-dir", str(char_dir), "--strict", "--strict-stability", "--json"],
+        )
+        assert rc_au == 0 and "Traceback" not in err_au, f"audit failed rc={rc_au} out={out_au} err={err_au}"
+        man = json.loads(out_au)
+        assert man["cubismAudit"]["score"] == 100, man["cubismAudit"]
+        assert man["stabilityDiagnostics"]["warningCount"] == 0, man["stabilityDiagnostics"]
+
+        # 3. Overwrite protection (without --overwrite must fail cleanly and leave rig.json untouched)
+        rc_ov1, out_ov1, err_ov1 = run_cli(
+            LIVE2D_DIR / "import_psd_layers.py",
+            ["--psd", str(psd_path), "--character-dir", str(char_dir)],
+            expect_ok=False,
+        )
+        assert rc_ov1 == 1 and "Traceback" not in err_ov1 and json.loads(out_ov1)["ok"] is False
+
+        # 4. --skip-hidden skips all hidden layers (including eye_*_closed, mouth_open, reference_guide)
+        skip_dir = tdir / "skip-hidden-char"
+        rc_sk, out_sk, err_sk = run_cli(
+            LIVE2D_DIR / "import_psd_layers.py",
+            ["--psd", str(psd_path), "--character-dir", str(skip_dir), "--skip-hidden"],
+        )
+        assert rc_sk == 0 and "Traceback" not in err_sk, err_sk
+        rep_sk = json.loads(out_sk)
+        sk_ids = {r["id"] for r in rep_sk["layers"]}
+        assert "eye_l_closed" not in sk_ids and "mouth_open" not in sk_ids
+        assert "reference_guide" in rep_sk["skippedHidden"] and "eye_l_closed" in rep_sk["skippedHidden"]
+
+        # 5. Security guards: bad characterId, oversized canvas/layers, path traversal
+        for bad_cid in ("../escape", "bad/name", "a:b", "CON", ""):
+            rc_bad, out_bad, err_bad = run_cli(
+                LIVE2D_DIR / "import_psd_layers.py",
+                ["--psd", str(psd_path), "--character-dir", str(tdir / "bad-cid"), "--character-id", bad_cid],
+                expect_ok=False,
+            )
+            assert rc_bad == 1 and "Traceback" not in err_bad and json.loads(out_bad)["ok"] is False, (bad_cid, out_bad)
+
+        for bad_w, bad_h in ((30001, 64), (8192, 8192), (0, 100)):
+            try:
+                import_psd_layers._check_size(bad_w, bad_h, "test")
+                raise AssertionError(f"Expected ValueError for {bad_w}x{bad_h}")
+            except ValueError:
+                pass
+        try:
+            import_psd_layers._safe_child_path(char_dir, "../escape.json")
+            raise AssertionError("Expected ValueError for path traversal")
+        except ValueError:
+            pass
+
+        # Corrupt / non-PSD input returns clean JSON error without traceback
+        bad_psd = tdir / "corrupt.psd"
+        bad_psd.write_bytes(b"NOT_A_VALID_PSD_HEADER_12345")
+        rc_corrupt, out_corrupt, err_corrupt = run_cli(
+            LIVE2D_DIR / "import_psd_layers.py",
+            ["--psd", str(bad_psd), "--character-dir", str(tdir / "corrupt-out")],
+            expect_ok=False,
+        )
+        assert rc_corrupt == 1 and "Traceback" not in err_corrupt and json.loads(out_corrupt)["ok"] is False, out_corrupt
+
+        print(
+            f"  PASS import_psd_layers: layers={rep['layerCount']}, groups={rep['groupCount']}, "
+            f"clips={rep['clipMaskCount']}, audit=100/100, stabilityWarnings=0, securityGuards=OK"
+        )
+        return {
+            "importedLayers": rep["layerCount"],
+            "clipMaskCount": rep["clipMaskCount"],
+            "auditScore": man["cubismAudit"]["score"],
+            "stabilityWarnings": man["stabilityDiagnostics"]["warningCount"],
+            "skipHiddenCount": len(rep_sk["skippedHidden"]),
+            "securityGuardsPassed": True,
+        }
 
 
 if __name__ == "__main__":

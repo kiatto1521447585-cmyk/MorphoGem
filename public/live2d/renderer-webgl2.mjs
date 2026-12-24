@@ -2474,6 +2474,55 @@ export class WebGL2Live2DRenderer {
     return { totalTriangles, invertedCount, perLayer };
   }
 
+  /**
+   * Quantitative geometry metrics (deformed bbox & centroid) for every visible layer in the
+   * current rendered frame, computed purely from in-memory deformed vertex positions (zero GPU readback).
+   */
+  getDeformedLayerMetrics() {
+    const layers = [];
+    for (const entry of this.layerEntries) {
+      if (!entry.lastVisible || entry.lastAlpha <= 0.004) continue;
+      const pos = entry.positions;
+      if (!pos || pos.length < 2) continue;
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      let sumX = 0;
+      let sumY = 0;
+      let count = 0;
+      for (let i = 0; i < pos.length; i += 2) {
+        const x = pos[i];
+        const y = pos[i + 1];
+        if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        sumX += x;
+        sumY += y;
+        count++;
+      }
+      if (count === 0 || !Number.isFinite(minX)) continue;
+      layers.push({
+        layerId: entry.layer.id,
+        zIndex: Number(entry.layer.zIndex) || 0,
+        alpha: Number(entry.lastAlpha.toFixed(4)),
+        bbox: {
+          x: Number(minX.toFixed(2)),
+          y: Number(minY.toFixed(2)),
+          width: Number((maxX - minX).toFixed(2)),
+          height: Number((maxY - minY).toFixed(2)),
+        },
+        centroid: {
+          x: Number((sumX / count).toFixed(2)),
+          y: Number((sumY / count).toFixed(2)),
+        },
+      });
+    }
+    return { layerCount: layers.length, layers };
+  }
+
   _renderExploded3D(viewVec, targetFbo, fbWidth, fbHeight, clearTarget, cw, ch) {
     const gl = this.gl;
     clearTarget();

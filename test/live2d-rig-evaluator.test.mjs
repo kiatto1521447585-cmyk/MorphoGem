@@ -22,6 +22,7 @@ import {
   summarizeMeshInversions,
   runRegressionCases,
   selectSoloInspectionTargets,
+  compareQaReports,
 } from '../scripts/live2d/qa_render_studio.mjs';
 
 const DEG = Math.PI / 180;
@@ -641,4 +642,135 @@ test('hat on head child bone with inheritPerspective bends on skull dome without
   // Headwear brim skull-dome grading hugs forehead tightly vs both rigid non-inherited hat and ungraded depth=0.75 prop
   assert.ok(sepSyncedHat < sepUngradedProp * 0.5, `expected headwear brim grading to cut separation by >50%: hat=${sepSyncedHat.toFixed(2)} vs prop=${sepUngradedProp.toFixed(2)}`);
   assert.ok(sepSyncedHat < sepRigidHat * 0.25, `expected inherited perspective hat to eliminate rigid-translate hover: synced=${sepSyncedHat.toFixed(2)} vs rigid=${sepRigidHat.toFixed(2)}`);
+});
+
+test('getDeformedLayerMetrics reports bbox and centroid strictly for visible layers after deformation', () => {
+  const {renderer} = mockScene();
+  renderer.render();
+  const baseMetrics = renderer.getDeformedLayerMetrics();
+  assert.ok(baseMetrics.layerCount >= 2);
+  const lash = baseMetrics.layers.find(l => l.layerId === 'eye_r_lash');
+  assert.ok(lash, 'expected eye_r_lash in deformed metrics');
+  assert.equal(lash.bbox.x, 0);
+  assert.equal(lash.bbox.y, 0);
+  assert.equal(lash.bbox.width, 10);
+  assert.equal(lash.bbox.height, 10);
+  assert.equal(lash.centroid.x, 5);
+  assert.equal(lash.centroid.y, 5);
+
+  // Simulate deformed mesh shift (+12.5, -3.25) and hidden mask layer
+  const lashEntry = renderer.layerById.get('eye_r_lash');
+  for (let i = 0; i < lashEntry.positions.length; i += 2) {
+    lashEntry.positions[i] += 12.5;
+    lashEntry.positions[i + 1] -= 3.25;
+  }
+  renderer.layerById.get('mask').lastVisible = false;
+  const shifted = renderer.getDeformedLayerMetrics();
+  assert.equal(shifted.layers.some(l => l.layerId === 'mask'), false);
+  const lash2 = shifted.layers.find(l => l.layerId === 'eye_r_lash');
+  assert.equal(lash2.bbox.x, 12.5);
+  assert.equal(lash2.bbox.y, -3.25);
+  assert.equal(lash2.centroid.x, 17.5);
+  assert.equal(lash2.centroid.y, 1.75);
+});
+
+test('compareQaReports accurately classifies identical, improved, and regressed QA runs', () => {
+  const baseline = {
+    runtimeExceptions: [],
+    consoleErrors: [],
+    meshInversions: {
+      totalInvertedTriangles: 10,
+      perPose: [
+        {pose: 'turn:AngleX=26,AngleY=0,AngleZ=6', invertedCount: 6},
+        {pose: 'turn:AngleX=-26,AngleY=0,AngleZ=-6', invertedCount: 4},
+      ],
+    },
+    regressionCases: {
+      results: [
+        {name: 'blink-right', passed: false},
+        {name: 'mouth-open', passed: true},
+      ],
+    },
+    poseMetrics: [
+      {
+        pose: 'turn:AngleX=26,AngleY=0,AngleZ=6',
+        layers: [
+          {layerId: 'face_base', bbox: {x: 100, y: 100, width: 200, height: 220}, centroid: {x: 200, y: 210}},
+          {layerId: 'hat', bbox: {x: 90, y: 40, width: 220, height: 90}, centroid: {x: 200, y: 85}},
+        ],
+      },
+    ],
+  };
+
+  // 1) Identical run -> zero deltas, no regression
+  const same = compareQaReports(baseline, structuredClone(baseline));
+  assert.equal(same.hasRegression, false);
+  assert.equal(same.inversionDelta, 0);
+  assert.equal(same.maxCentroidDeltaPx, 0);
+  assert.deepEqual(same.topLayerShifts, []);
+
+  // 2) Improved run -> fewer inversions + fixed case + intentional small shift -> no regression
+  const improved = {
+    runtimeExceptions: [],
+    consoleErrors: [],
+    meshInversions: {
+      totalInvertedTriangles: 4,
+      perPose: [
+        {pose: 'turn:AngleX=26,AngleY=0,AngleZ=6', invertedCount: 0},
+        {pose: 'turn:AngleX=-26,AngleY=0,AngleZ=-6', invertedCount: 4},
+      ],
+    },
+    regressionCases: {
+      results: [
+        {name: 'blink-right', passed: true},
+        {name: 'mouth-open', passed: true},
+      ],
+    },
+    poseMetrics: [
+      {
+        pose: 'turn:AngleX=26,AngleY=0,AngleZ=6',
+        layers: [
+          {layerId: 'face_base', bbox: {x: 100, y: 100, width: 200, height: 220}, centroid: {x: 200, y: 210}},
+          {layerId: 'hat', bbox: {x: 93, y: 44, width: 220, height: 90}, centroid: {x: 203, y: 89}},
+        ],
+      },
+    ],
+  };
+  const diffOk = compareQaReports(baseline, improved);
+  assert.equal(diffOk.hasRegression, false);
+  assert.equal(diffOk.inversionDelta, -6);
+  assert.equal(diffOk.improvedPoses.length, 1);
+  assert.deepEqual(diffOk.regressionCaseChanges, {fixed: ['blink-right'], broken: []});
+  assert.equal(diffOk.maxCentroidDeltaPx, 5);
+  assert.equal(diffOk.topLayerShifts[0].layerId, 'hat');
+
+  // Optional maxCentroidDriftPx threshold flags excessive drift as regression
+  const driftStrict = compareQaReports(baseline, improved, {maxCentroidDriftPx: 3});
+  assert.equal(driftStrict.hasRegression, true);
+
+  // 3) Regressed run -> extra console error + new inverted pose + broken case -> hasRegression true
+  const regressed = {
+    runtimeExceptions: [],
+    consoleErrors: ['WebGL error'],
+    meshInversions: {
+      totalInvertedTriangles: 14,
+      perPose: [
+        {pose: 'turn:AngleX=26,AngleY=0,AngleZ=6', invertedCount: 10},
+        {pose: 'turn:AngleX=-26,AngleY=0,AngleZ=-6', invertedCount: 4},
+      ],
+    },
+    regressionCases: {
+      results: [
+        {name: 'blink-right', passed: false},
+        {name: 'mouth-open', passed: false},
+      ],
+    },
+    poseMetrics: baseline.poseMetrics,
+  };
+  const diffBad = compareQaReports(baseline, regressed);
+  assert.equal(diffBad.hasRegression, true);
+  assert.equal(diffBad.inversionDelta, 4);
+  assert.equal(diffBad.regressedPoses.length, 1);
+  assert.deepEqual(diffBad.regressionCaseChanges.broken, ['mouth-open']);
+  assert.deepEqual(diffBad.errorDelta, {runtimeExceptions: 0, consoleErrors: 1});
 });

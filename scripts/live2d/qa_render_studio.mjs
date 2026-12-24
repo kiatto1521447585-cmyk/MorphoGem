@@ -41,6 +41,8 @@ Options:
   --demo               Force loading the built-in 2.5D demo avatar via window.__morphoLive2D.loadDemo()
   --regression-cases <dir>  Replay every *.json bad-frame regression case inside <dir>
   --fail-on-inversion  Exit non-zero when extreme-pose mesh triangle inversions are detected
+  --compare-report <file>   Compare current QA run against a prior qa_report.json (inversions, cases, layer drift)
+  --fail-on-regression      Exit non-zero when --compare-report detects regressions (errors/inversions/broken cases)
   MGEM_QA_OFFLINE_DEMO=1  Use local CDP pipes and read-only in-process requests for --demo only
   --browser <path>     Explicit Edge/Chrome executable path (or set env CDP_BROWSER)
   --width <px>         Browser viewport width (default: 1280)
@@ -58,6 +60,8 @@ function parseArgs(argv) {
     demo: false,
     regressionCases: '',
     failOnInversion: false,
+    compareReport: '',
+    failOnRegression: false,
     browser: '',
     width: 1280,
     height: 900,
@@ -72,6 +76,10 @@ function parseArgs(argv) {
       opts.demo = true;
     } else if (a === '--fail-on-inversion') {
       opts.failOnInversion = true;
+    } else if (a === '--compare-report' && argv[i + 1]) {
+      opts.compareReport = argv[++i];
+    } else if (a === '--fail-on-regression') {
+      opts.failOnRegression = true;
     } else if (a === '--regression-cases' && argv[i + 1]) {
       opts.regressionCases = argv[++i];
     } else if (a === '--url' && argv[i + 1]) {
@@ -610,6 +618,186 @@ async function collectMeshInversions(cdp, poseLabel) {
     invertedCount: Math.max(0, Number(raw?.invertedCount) || 0),
     worstLayers: offenders,
     available: Boolean(raw?.available),
+  };
+}
+
+async function collectPoseLayerMetrics(cdp, poseLabel) {
+  const raw = await cdp.evalJs(`(() => {
+    const api = window.__morphoLive2D || {};
+    if (typeof api.getLayerMetrics !== 'function') {
+      return { available: false, layerCount: 0, layers: [] };
+    }
+    try {
+      const r = api.getLayerMetrics() || {};
+      return {
+        available: true,
+        layerCount: Math.max(0, Number(r.layerCount) || 0),
+        layers: Array.isArray(r.layers) ? r.layers : [],
+      };
+    } catch (err) {
+      return { available: false, error: String(err && err.message || err), layerCount: 0, layers: [] };
+    }
+  })()`).catch(() => ({available: false, layerCount: 0, layers: []}));
+
+  const layers = (Array.isArray(raw?.layers) ? raw.layers : [])
+    .filter(l => l && typeof l.layerId === 'string' && l.layerId)
+    .map(l => ({
+      layerId: String(l.layerId),
+      zIndex: Number(l.zIndex) || 0,
+      alpha: Number(l.alpha) || 0,
+      bbox: {
+        x: Number(l.bbox?.x) || 0,
+        y: Number(l.bbox?.y) || 0,
+        width: Number(l.bbox?.width) || 0,
+        height: Number(l.bbox?.height) || 0,
+      },
+      centroid: {
+        x: Number(l.centroid?.x) || 0,
+        y: Number(l.centroid?.y) || 0,
+      },
+    }));
+
+  return {
+    pose: String(poseLabel),
+    available: Boolean(raw?.available),
+    layerCount: layers.length,
+    layers,
+  };
+}
+
+/**
+ * Pure before/after diff between two `qa_report.json` objects.
+ * Quantifies mesh inversion changes, bad-frame regression case flips, error deltas,
+ * and per-pose deformed layer centroid/bbox drift across shared poses & layers.
+ */
+export function compareQaReports(beforeReport, afterReport, options = {}) {
+  const before = beforeReport && typeof beforeReport === 'object' ? beforeReport : {};
+  const after = afterReport && typeof afterReport === 'object' ? afterReport : {};
+
+  const beforeErrs = Array.isArray(before.runtimeExceptions) ? before.runtimeExceptions.length : 0;
+  const afterErrs = Array.isArray(after.runtimeExceptions) ? after.runtimeExceptions.length : 0;
+  const beforeConsole = Array.isArray(before.consoleErrors) ? before.consoleErrors.length : 0;
+  const afterConsole = Array.isArray(after.consoleErrors) ? after.consoleErrors.length : 0;
+  const errorDelta = {
+    runtimeExceptions: afterErrs - beforeErrs,
+    consoleErrors: afterConsole - beforeConsole,
+  };
+
+  // Mesh inversions comparison
+  const bInvTotal = Math.max(0, Number(before.meshInversions?.totalInvertedTriangles) || 0);
+  const aInvTotal = Math.max(0, Number(after.meshInversions?.totalInvertedTriangles) || 0);
+  const inversionDelta = aInvTotal - bInvTotal;
+
+  const bInvByPose = new Map();
+  for (const p of Array.isArray(before.meshInversions?.perPose) ? before.meshInversions.perPose : []) {
+    if (p && typeof p.pose === 'string') bInvByPose.set(p.pose, Math.max(0, Number(p.invertedCount) || 0));
+  }
+  const improvedPoses = [];
+  const regressedPoses = [];
+  let comparedInversionPoses = 0;
+  for (const p of Array.isArray(after.meshInversions?.perPose) ? after.meshInversions.perPose : []) {
+    if (!p || typeof p.pose !== 'string' || !bInvByPose.has(p.pose)) continue;
+    comparedInversionPoses++;
+    const prev = bInvByPose.get(p.pose);
+    const cur = Math.max(0, Number(p.invertedCount) || 0);
+    if (cur < prev) {
+      improvedPoses.push({pose: p.pose, before: prev, after: cur, delta: cur - prev});
+    } else if (cur > prev) {
+      regressedPoses.push({pose: p.pose, before: prev, after: cur, delta: cur - prev});
+    }
+  }
+  improvedPoses.sort((a, b) => a.delta - b.delta);
+  regressedPoses.sort((a, b) => b.delta - a.delta);
+
+  // Bad-frame regression cases comparison
+  const bCases = new Map();
+  for (const c of Array.isArray(before.regressionCases?.results) ? before.regressionCases.results : []) {
+    if (c && typeof c.name === 'string') bCases.set(c.name, Boolean(c.passed));
+  }
+  const fixedCases = [];
+  const brokenCases = [];
+  for (const c of Array.isArray(after.regressionCases?.results) ? after.regressionCases.results : []) {
+    if (!c || typeof c.name !== 'string' || !bCases.has(c.name)) continue;
+    const prevPass = bCases.get(c.name);
+    const curPass = Boolean(c.passed);
+    if (!prevPass && curPass) fixedCases.push(c.name);
+    else if (prevPass && !curPass) brokenCases.push(c.name);
+  }
+
+  // Per-pose deformed layer geometry drift comparison
+  const bMetricsByPose = new Map();
+  for (const pm of Array.isArray(before.poseMetrics) ? before.poseMetrics : []) {
+    if (!pm || typeof pm.pose !== 'string' || !Array.isArray(pm.layers)) continue;
+    const layerMap = new Map();
+    for (const l of pm.layers) {
+      if (l && typeof l.layerId === 'string') layerMap.set(l.layerId, l);
+    }
+    bMetricsByPose.set(pm.pose, layerMap);
+  }
+
+  let comparedMetricPoses = 0;
+  let comparedLayerSamples = 0;
+  let maxCentroidDeltaPx = 0;
+  const shifts = [];
+  for (const pm of Array.isArray(after.poseMetrics) ? after.poseMetrics : []) {
+    if (!pm || typeof pm.pose !== 'string' || !Array.isArray(pm.layers)) continue;
+    const bLayers = bMetricsByPose.get(pm.pose);
+    if (!bLayers) continue;
+    comparedMetricPoses++;
+    for (const l of pm.layers) {
+      if (!l || typeof l.layerId !== 'string') continue;
+      const bl = bLayers.get(l.layerId);
+      if (!bl) continue;
+      comparedLayerSamples++;
+      const dx = (Number(l.centroid?.x) || 0) - (Number(bl.centroid?.x) || 0);
+      const dy = (Number(l.centroid?.y) || 0) - (Number(bl.centroid?.y) || 0);
+      const dist = Math.hypot(dx, dy);
+      if (dist > maxCentroidDeltaPx) maxCentroidDeltaPx = dist;
+      if (dist >= 0.01) {
+        shifts.push({
+          pose: pm.pose,
+          layerId: l.layerId,
+          dx: Number(dx.toFixed(2)),
+          dy: Number(dy.toFixed(2)),
+          centroidDeltaPx: Number(dist.toFixed(2)),
+          bboxWidthDelta: Number(((Number(l.bbox?.width) || 0) - (Number(bl.bbox?.width) || 0)).toFixed(2)),
+          bboxHeightDelta: Number(((Number(l.bbox?.height) || 0) - (Number(bl.bbox?.height) || 0)).toFixed(2)),
+        });
+      }
+    }
+  }
+  shifts.sort((a, b) => b.centroidDeltaPx - a.centroidDeltaPx);
+  const topLayerShifts = shifts.slice(0, 10);
+
+  const maxDriftLimit = Number(options.maxCentroidDriftPx);
+  const driftExceeded = Number.isFinite(maxDriftLimit) && maxDriftLimit >= 0 && maxCentroidDeltaPx > maxDriftLimit;
+  const hasRegression = Boolean(
+    errorDelta.runtimeExceptions > 0 ||
+      errorDelta.consoleErrors > 0 ||
+      inversionDelta > 0 ||
+      regressedPoses.length > 0 ||
+      brokenCases.length > 0 ||
+      driftExceeded
+  );
+
+  return {
+    ...(options.baselinePath ? {baselinePath: String(options.baselinePath)} : {}),
+    comparedPoses: Math.max(comparedInversionPoses, comparedMetricPoses),
+    comparedMetricPoses,
+    comparedLayerSamples,
+    beforeInversions: bInvTotal,
+    afterInversions: aInvTotal,
+    inversionDelta,
+    improvedPoses,
+    regressedPoses,
+    regressionCaseChanges: {
+      fixed: fixedCases,
+      broken: brokenCases,
+    },
+    errorDelta,
+    maxCentroidDeltaPx: Number(maxCentroidDeltaPx.toFixed(2)),
+    topLayerShifts,
+    hasRegression,
   };
 }
 
@@ -1154,6 +1342,7 @@ async function main() {
     const turnAnglesY = [18, 0, -18];
     const turnTiles = [];
     const meshInversionPoses = [];
+    const poseMetrics = [];
     for (const ay of turnAnglesY) {
       for (const ax of turnAnglesX) {
         const az = ax < 0 ? -6 : ax > 0 ? 6 : 0;
@@ -1174,9 +1363,9 @@ async function main() {
           panY: closeupCam.panY,
           expressionId: null,
         });
-        meshInversionPoses.push(
-          await collectMeshInversions(cdp, `turn:AngleX=${ax},AngleY=${ay},AngleZ=${az}`)
-        );
+        const turnPoseLabel = `turn:AngleX=${ax},AngleY=${ay},AngleZ=${az}`;
+        meshInversionPoses.push(await collectMeshInversions(cdp, turnPoseLabel));
+        poseMetrics.push(await collectPoseLayerMetrics(cdp, turnPoseLabel));
         const frameUrl = await captureStageFrameDataUrl(cdp);
         const label = `X:${ax >= 0 ? '+' : ''}${ax}°  Y:${ay >= 0 ? '+' : ''}${ay}°  Z:${az >= 0 ? '+' : ''}${az}°`;
         turnTiles.push({label, dataUrl: frameUrl});
@@ -1226,9 +1415,9 @@ async function main() {
           panY: closeupCam.panY,
           expressionId: expr.id,
         });
-        meshInversionPoses.push(
-          await collectMeshInversions(cdp, `expression:${expr.id}`)
-        );
+        const exprPoseLabel = `expression:${expr.id}`;
+        meshInversionPoses.push(await collectMeshInversions(cdp, exprPoseLabel));
+        poseMetrics.push(await collectPoseLayerMetrics(cdp, exprPoseLabel));
         const frameUrl = await captureStageFrameDataUrl(cdp);
         exprTiles.push({label: `${expr.name} (${expr.id})`, dataUrl: frameUrl});
       }
@@ -1244,6 +1433,7 @@ async function main() {
         expressionId: null,
       });
       meshInversionPoses.push(await collectMeshInversions(cdp, 'expression:neutral'));
+      poseMetrics.push(await collectPoseLayerMetrics(cdp, 'expression:neutral'));
       const frameUrl = await captureStageFrameDataUrl(cdp);
       exprTiles.push({label: 'Neutral (no expressions declared)', dataUrl: frameUrl});
     }
@@ -1321,9 +1511,9 @@ async function main() {
         panY: sp.cam.panY,
         expressionId: null,
       });
-      meshInversionPoses.push(
-        await collectMeshInversions(cdp, `stress:${sp.label}:AngleX=${sp.params.ParamAngleX}`)
-      );
+      const stressPoseLabel = `stress:${sp.label}:AngleX=${sp.params.ParamAngleX}`;
+      meshInversionPoses.push(await collectMeshInversions(cdp, stressPoseLabel));
+      poseMetrics.push(await collectPoseLayerMetrics(cdp, stressPoseLabel));
       const frameUrl = await captureStageFrameDataUrl(cdp);
       stressTiles.push({label: sp.label, dataUrl: frameUrl});
     }
@@ -1481,7 +1671,46 @@ async function main() {
 
     const allConsoleErrors = [...new Set([...cdpConsoleErrors, ...hookConsoleErrors])];
     const hasErrors = runtimeExceptions.length > 0 || allConsoleErrors.length > 0;
-    const reportOk = !hasErrors && !regressionFailed && !inversionFailed;
+
+    let comparison = null;
+    let comparisonFailed = false;
+    if (opts.compareReport) {
+      const baselinePath = path.resolve(opts.compareReport);
+      let stat;
+      try {
+        stat = await fs.stat(baselinePath);
+        if (!stat.isFile()) throw new Error('baseline report path is not a regular file');
+        if (stat.size > 32 * 1024 * 1024) throw new Error('baseline report exceeds 32 MiB size limit');
+        const rawText = await fs.readFile(baselinePath, 'utf8');
+        const baselineObj = JSON.parse(rawText.replace(/^\uFEFF/, ''));
+        if (!baselineObj || typeof baselineObj !== 'object' || Array.isArray(baselineObj)) {
+          throw new Error('baseline report must be a JSON object');
+        }
+        comparison = compareQaReports(
+          baselineObj,
+          {
+            meshInversions,
+            regressionCases,
+            poseMetrics,
+            runtimeExceptions,
+            consoleErrors: allConsoleErrors,
+          },
+          {baselinePath}
+        );
+        if (opts.failOnRegression && comparison.hasRegression) {
+          comparisonFailed = true;
+        }
+      } catch (err) {
+        comparison = {
+          baselinePath,
+          error: `failed to load --compare-report: ${err?.message || err}`,
+          hasRegression: true,
+        };
+        comparisonFailed = true;
+      }
+    }
+
+    const reportOk = !hasErrors && !regressionFailed && !inversionFailed && !comparisonFailed;
 
     const report = {
       ok: reportOk,
@@ -1503,7 +1732,9 @@ async function main() {
       },
       expressionsCaptured: exprTiles.length,
       meshInversions,
+      poseMetrics,
       regressionCases,
+      ...(comparison ? {comparison} : {}),
       runtimeExceptions,
       consoleErrors: allConsoleErrors,
     };
